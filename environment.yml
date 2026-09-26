@@ -1,0 +1,17 @@
+name: virtual_forest
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pytorch
+  - torchvision
+  - pytorch-cuda=11.8 #can change
+  - numpy
+  - pillow
+  - opencv
+  - pip
+  - pip:
+    - openexr

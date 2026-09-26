@@ -1,0 +1,13 @@
+data/
+*.png
+*.exr
+*.json
+
+__pycache__/
+*.pyc
+.env
+venv/
+
+slurm-*.out
+*.err
+*.log
