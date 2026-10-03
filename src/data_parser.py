@@ -1,0 +1,92 @@
+import json
+import numpy as np
+import os
+
+def resample_circles(circles_data, ground_level, expected_dbh, tree_id, num_circles=64):
+    centers = np.array([[c['Center']['X'], c['Center']['Y'], c['Center']['Z']] for c in circles_data])
+    normals = np.array([[c['Normal']['X'], c['Normal']['Y'], c['Normal']['Z']] for c in circles_data])
+    radii = np.array([c['Radius'] for c in circles_data])
+    
+    valid_idx = centers[:, 1] >= ground_level
+    centers = centers[valid_idx]
+    normals = normals[valid_idx]
+    radii = radii[valid_idx]
+    
+    diffs = np.diff(centers, axis=0)
+    dists = np.linalg.norm(diffs, axis=1)
+    cum_dists = np.insert(np.cumsum(dists), 0, 0)
+    
+    target_dists = np.linspace(0, cum_dists[-1], num_circles)
+    
+    resampled_centers = np.zeros((num_circles, 3))
+    resampled_normals = np.zeros((num_circles, 3))
+    
+    for i in range(3):
+        resampled_centers[:, i] = np.interp(target_dists, cum_dists, centers[:, i])
+        resampled_normals[:, i] = np.interp(target_dists, cum_dists, normals[:, i])
+        
+    resampled_radii = np.interp(target_dists, cum_dists, radii)
+    
+    norms = np.linalg.norm(resampled_normals, axis=1, keepdims=True)
+    resampled_normals = resampled_normals / norms
+    
+    circles_64 = np.column_stack((resampled_centers, resampled_normals, resampled_radii))
+    
+    closest_idx = np.argmin(np.abs(circles_64[:, 1]))
+    resampled_dbh = circles_64[closest_idx, 6] * 2
+    error_mm = abs(resampled_dbh - expected_dbh) * 1000
+    
+    if error_mm > 1.1:
+        print(f"WARNING: {tree_id} DBH error {error_mm:.2f}mm exceeds 1.1mm tolerance!")
+        
+    return circles_64
+
+def process_dataset(json_path, output_npz_path):
+    print("Loading Trees.json...")
+    with open(json_path, 'r') as f:
+        data = json.load(f)
+        
+    trees = data['Elements']
+    
+    tree_ids, species, dbhs, ground_levels = [], [], [], []
+    all_circles, all_poses, all_image_paths = [], [], []
+    
+    for i, tree in enumerate(trees):
+        tree_id = f"tree_{i}"
+        tree_ids.append(tree_id)
+        species.append(tree['Species'])
+        dbhs.append(tree['DBH'])
+        ground_levels.append(tree['GroundLevel'])
+        
+        circles_64 = resample_circles(tree['Circles'], tree['GroundLevel'], tree['DBH'], tree_id, num_circles=64)
+        all_circles.append(circles_64)
+        
+        tree_poses = []
+        tree_img_paths = []
+        for j, view in enumerate(tree['Views']):
+            img_path = f"images/{tree_id}_view_{j}.png"
+            tree_img_paths.append(img_path)
+            
+            loc = view['CameraLocation']
+            rot = view['Rotation']
+            pose = [loc['X'], loc['Y'], loc['Z'], rot['QuaternionW'], rot['X'], rot['Y'], rot['Z']]
+            tree_poses.append(pose)
+            
+        all_poses.append(tree_poses)
+        all_image_paths.append(tree_img_paths)
+        
+    print(f"Saving processed data to {output_npz_path}...")
+    np.savez(
+        output_npz_path,
+        tree_id=np.array(tree_ids, dtype=str),
+        species=np.array(species, dtype=str),
+        dbh=np.array(dbhs, dtype=np.float32),
+        ground_level=np.array(ground_levels, dtype=np.float32),
+        circles=np.array(all_circles, dtype=np.float32),
+        poses=np.array(all_poses, dtype=np.float32),
+        image_paths=np.array(all_image_paths, dtype=str)
+    )
+    print("Done! Data contract fulfilled.")
+
+if __name__ == "__main__":
+    process_dataset('raw/Trees.json', 'processed/sample_v1.npz')
