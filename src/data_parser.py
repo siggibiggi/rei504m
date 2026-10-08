@@ -1,16 +1,36 @@
+import re
+
+def parse_xyz(s):
+    v = dict(re.findall(r"([XYZ])=(\S+)", s))
+    return [float(v["X"]), float(v["Y"]), float(v["Z"])]
+
 import json
 import numpy as np
 import os
 
 def resample_circles(circles_data, ground_level, expected_dbh, tree_id, num_circles=64):
-    centers = np.array([[c['Center']['X'], c['Center']['Y'], c['Center']['Z']] for c in circles_data])
-    normals = np.array([[c['Normal']['X'], c['Normal']['Y'], c['Normal']['Z']] for c in circles_data])
+    centers = np.array([parse_xyz(c['Centre']) for c in circles_data])
+    normals = np.array([parse_xyz(c['Normal']) for c in circles_data])
     radii = np.array([c['Radius'] for c in circles_data])
     
     valid_idx = centers[:, 1] >= ground_level
     centers = centers[valid_idx]
+
+    if len(centers) == 0:
+    raise ValueError(f"Tree {tree_id} has no circles at/above ground level ({ground_level}).")
+        
     normals = normals[valid_idx]
     radii = radii[valid_idx]
+
+    _, unique_idx = np.unique(centers[:, 1], return_index=True)
+    unique_idx = np.sort(unique_idx)
+
+    centers = centers[unique_idx]
+    normals = normals[unique_idx]
+    radii = radii[unique_idx]
+
+    if len(centers) < 2:
+    return np.tile(np.hstack([centers[0], normals[0], radii[0]]), (num_circles, 1))
     
     diffs = np.diff(centers, axis=0)
     dists = np.linalg.norm(diffs, axis=1)
@@ -63,13 +83,20 @@ def process_dataset(json_path, output_npz_path):
         
         tree_poses = []
         tree_img_paths = []
-        for j, view in enumerate(tree['Views']):
+        for j, view in enumerate(tree["Views"]):
             img_path = f"images/{tree_id}_view_{j}.png"
             tree_img_paths.append(img_path)
-            
-            loc = view['CameraLocation']
-            rot = view['Rotation']
-            pose = [loc['X'], loc['Y'], loc['Z'], rot['QuaternionW'], rot['X'], rot['Y'], rot['Z']]
+
+            loc = parse_xyz(view["CameraLocation"])
+            pose = [
+                loc[0],
+                loc[1],
+                loc[2],
+                view["RotationQuaternionW"],
+                view["RotationQuaternionX"],
+                view["RotationQuaternionY"],
+                view["RotationQuaternionZ"],
+            ]
             tree_poses.append(pose)
             
         all_poses.append(tree_poses)
