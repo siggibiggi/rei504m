@@ -47,11 +47,16 @@ def build_model(name):
     return TreeDBHModel(num_circles=K)
 
 
-def loss_fn(pred, batch, dbh_weight=1.0):
-    """Baseline loss: how far the predicted circles and DBH are from the true ones."""
+def loss_fn(pred, batch, dbh_weight=1.0, radius_weight=0.0):
+    """Baseline loss: how far the predicted circles and DBH are from the true ones.
+
+    radius_weight > 0 pushes extra on the thickness, which matters most to Orb.
+    0 keeps the plain baseline.
+    """
     circle_loss = nn.functional.smooth_l1_loss(pred, batch["circles"])
     dbh_loss = nn.functional.l1_loss(dbh_from_circles(pred), batch["dbh"])
-    return circle_loss + dbh_weight * dbh_loss
+    radius_loss = nn.functional.l1_loss(pred[..., 6], batch["circles"][..., 6])
+    return circle_loss + dbh_weight * dbh_loss + radius_weight * radius_loss
 
 
 def to_device(batch, device):
@@ -80,6 +85,8 @@ def main(argv=None):
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--radius-weight", type=float, default=0.0,
+                   help="extra weight on the radius in the loss (0 = plain baseline)")
     args = p.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -102,7 +109,8 @@ def main(argv=None):
         total = 0.0
         for batch in loaders["train"]:
             batch = to_device(batch, device)
-            loss = loss_fn(model(batch["views"], batch["view_mask"]), batch)
+            loss = loss_fn(model(batch["views"], batch["view_mask"]), batch,
+                           radius_weight=args.radius_weight)
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -118,6 +126,7 @@ def main(argv=None):
     model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
     summary = {
         "model": args.model, "epochs": args.epochs, "batch_size": args.batch_size, "lr": args.lr,
+        "radius_weight": args.radius_weight,
         "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "seconds": round(time.time() - start, 1), "best_epoch": best_epoch,
         "val": evaluate(model, loaders["val"], device),
@@ -129,7 +138,8 @@ def main(argv=None):
         json.dump(summary, f, indent=1)
     t = summary["test"]
     print(f"TEST ({t['trees']} trees): DBH MAE {t['dbh_mae_cm']:.2f} cm, "
-          f"RMSE {t['dbh_rmse_cm']:.2f} cm. Results in {run_dir}", flush=True)
+          f"RMSE {t['dbh_rmse_cm']:.2f} cm, within 3 cm {t['dbh_within_3cm_pct']:.0f}%. "
+          f"Results in {run_dir}", flush=True)
     return summary
 
 

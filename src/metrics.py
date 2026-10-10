@@ -29,6 +29,7 @@ def summarise(errors):
         "trees": len(dbh),
         "dbh_mae_cm": dbh.mean().item(),
         "dbh_rmse_cm": dbh.pow(2).mean().sqrt().item(),
+        "dbh_within_3cm_pct": 100 * (dbh <= 3).float().mean().item(),  # Orb: about 3 cm is as good as today
         "radius_mae_cm": torch.cat(errors["radius_error_cm"]).mean().item(),
         "centre_error_cm": torch.cat(errors["centre_error_cm"]).mean().item(),
     }
