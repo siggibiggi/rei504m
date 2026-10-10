@@ -9,7 +9,8 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
 #SBATCH --time=00:15:00
-#SBATCH --output=slurm-%x-%j.out
+# job output goes to the group runs folder, so the whole group can read it
+#SBATCH --output=/p/scratch/training2654/rei504m_group3/data_bcc7993822f8/runs/slurm-%x-%j.out
 
 # our private group folder on JURECA scratch (DATA_CONTRACT.md, section 6)
 GROUP_DIR=/p/scratch/training2654/rei504m_group3/data_bcc7993822f8
