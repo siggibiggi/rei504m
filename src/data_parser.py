@@ -17,7 +17,7 @@ def resample_circles(circles_data, ground_level, expected_dbh, tree_id, num_circ
     centers = centers[valid_idx]
 
     if len(centers) == 0:
-    raise ValueError(f"Tree {tree_id} has no circles at/above ground level ({ground_level}).")
+        raise ValueError(f"Tree {tree_id} has no circles at/above ground level ({ground_level}).")
         
     normals = normals[valid_idx]
     radii = radii[valid_idx]
@@ -30,7 +30,7 @@ def resample_circles(circles_data, ground_level, expected_dbh, tree_id, num_circ
     radii = radii[unique_idx]
 
     if len(centers) < 2:
-    return np.tile(np.hstack([centers[0], normals[0], radii[0]]), (num_circles, 1))
+        return np.tile(np.hstack([centers[0], normals[0], radii[0]]), (num_circles, 1))
     
     diffs = np.diff(centers, axis=0)
     dists = np.linalg.norm(diffs, axis=1)
@@ -73,6 +73,10 @@ def process_dataset(json_path, output_npz_path):
     
     for i, tree in enumerate(trees):
         tree_id = f"tree_{i}"
+
+        if tree_id == "tree_8":
+            continue
+        
         tree_ids.append(tree_id)
         species.append(tree['Species'])
         dbhs.append(tree['DBH'])
