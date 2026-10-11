@@ -1,7 +1,9 @@
 #!/bin/bash
 # Training job for JURECA (US8 + US9). Submit from the repo folder:
 #   sbatch scripts/jureca_train.sbatch
-# Needs processed/sample_v1.npz and processed/split_v1.json in the group folder.
+# Another data file and extra train.py settings, for example run 2:
+#   NPZ=sample_v2.npz sbatch scripts/jureca_train.sbatch --radius-weight 5
+# Needs the npz and processed/split_v1.json in the group folder.
 #SBATCH --job-name=rei504m_train
 #SBATCH --account=training2654
 #SBATCH --partition=dc-gpu
@@ -24,7 +26,7 @@ export TORCH_HOME=$GROUP_DIR/torch_cache
 umask 007
 srun python scripts/train.py \
     --data-root "$GROUP_DIR/raw" \
-    --npz "$GROUP_DIR/processed/sample_v1.npz" \
+    --npz "$GROUP_DIR/processed/${NPZ:-sample_v1.npz}" \
     --split "$GROUP_DIR/processed/split_v1.json" \
     --runs "$GROUP_DIR/runs" \
-    --model resnet --epochs 30 --batch-size 8
+    --model resnet --epochs 30 --batch-size 8 "$@"

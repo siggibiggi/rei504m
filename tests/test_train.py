@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 import torch
 from data.dummy import make_dummy_batch
-from metrics import batch_errors, dbh_from_circles, summarise
+from metrics import batch_errors, dbh_from_circles, guess_average, summarise
 from test_loader import make_fake_dataset
 import train
 
@@ -32,6 +32,14 @@ def test_summary_numbers():
     assert math.isclose(s["dbh_mae_cm"], 8 / 3, rel_tol=1e-6)
     assert math.isclose(s["dbh_rmse_cm"], math.sqrt(30 / 3), rel_tol=1e-6)
     assert math.isclose(s["dbh_within_3cm_pct"], 200 / 3, rel_tol=1e-6)
+
+
+def test_guess_average():
+    # training trees 10 and 30 cm -> always guess 20 cm; test trees 18 and 25 cm are off by 2 and 5 cm
+    g = guess_average(torch.tensor([0.10, 0.30]), torch.tensor([0.18, 0.25]))
+    assert math.isclose(g["guess_dbh_cm"], 20, rel_tol=1e-5)
+    assert math.isclose(g["dbh_mae_cm"], 3.5, rel_tol=1e-5)
+    assert math.isclose(g["dbh_within_3cm_pct"], 50, rel_tol=1e-5)
 
 
 def test_radius_weight_only_adds_to_the_loss():
@@ -64,3 +72,4 @@ def test_training_run_saves_results(tmp_path):
     assert math.isfinite(summary["test"]["dbh_mae_cm"])
     assert 0 <= summary["test"]["dbh_within_3cm_pct"] <= 100
     assert summary["radius_weight"] == 0.0
+    assert summary["guess_average"]["test"]["trees"] == 1

@@ -22,14 +22,27 @@ def batch_errors(pred_circles, batch):
     }
 
 
-def summarise(errors):
-    """Turns the per-tree errors of a whole split into the numbers for the report."""
-    dbh = torch.cat(errors["dbh_error_cm"])
+def dbh_stats(dbh_error_cm):
+    """MAE, RMSE and share within 3 cm for a list of per-tree DBH errors in cm."""
+    dbh = dbh_error_cm.abs()
     return {
         "trees": len(dbh),
         "dbh_mae_cm": dbh.mean().item(),
         "dbh_rmse_cm": dbh.pow(2).mean().sqrt().item(),
         "dbh_within_3cm_pct": 100 * (dbh <= 3).float().mean().item(),  # Orb: about 3 cm is as good as today
+    }
+
+
+def summarise(errors):
+    """Turns the per-tree errors of a whole split into the numbers for the report."""
+    return {
+        **dbh_stats(torch.cat(errors["dbh_error_cm"])),
         "radius_mae_cm": torch.cat(errors["radius_error_cm"]).mean().item(),
         "centre_error_cm": torch.cat(errors["centre_error_cm"]).mean().item(),
     }
+
+
+def guess_average(train_dbh, dbh):
+    """Baseline without a model: guess the average training DBH for every tree. Inputs in metres."""
+    guess = train_dbh.mean()
+    return {"guess_dbh_cm": 100 * guess.item(), **dbh_stats(100 * (dbh - guess))}

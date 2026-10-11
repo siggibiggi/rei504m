@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import torch
 import torch.nn as nn
 from data.loader import make_loader
-from metrics import batch_errors, dbh_from_circles, summarise
+from metrics import batch_errors, dbh_from_circles, guess_average, summarise
 
 K = 64  # circles per tree (contract section 2)
 
@@ -129,17 +129,23 @@ def main(argv=None):
         "radius_weight": args.radius_weight,
         "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "seconds": round(time.time() - start, 1), "best_epoch": best_epoch,
+        "npz": args.npz,
         "val": evaluate(model, loaders["val"], device),
         "test": evaluate(model, loaders["test"], device),
+        # what the model has to beat: the same guess for every tree
+        "guess_average": {s: guess_average(loaders["train"].dataset.dbh, loaders[s].dataset.dbh)
+                          for s in ["val", "test"]},
     }
     with open(os.path.join(run_dir, "history.json"), "w") as f:
         json.dump(history, f, indent=1)
     with open(os.path.join(run_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
-    t = summary["test"]
+    t, g = summary["test"], summary["guess_average"]["test"]
     print(f"TEST ({t['trees']} trees): DBH MAE {t['dbh_mae_cm']:.2f} cm, "
-          f"RMSE {t['dbh_rmse_cm']:.2f} cm, within 3 cm {t['dbh_within_3cm_pct']:.0f}%. "
-          f"Results in {run_dir}", flush=True)
+          f"RMSE {t['dbh_rmse_cm']:.2f} cm, within 3 cm {t['dbh_within_3cm_pct']:.0f}%", flush=True)
+    print(f"GUESS AVERAGE ({g['guess_dbh_cm']:.1f} cm for every tree): DBH MAE {g['dbh_mae_cm']:.2f} cm, "
+          f"RMSE {g['dbh_rmse_cm']:.2f} cm, within 3 cm {g['dbh_within_3cm_pct']:.0f}%", flush=True)
+    print(f"Results in {run_dir}", flush=True)
     return summary
 
 
