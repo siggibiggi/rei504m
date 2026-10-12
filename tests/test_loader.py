@@ -61,6 +61,19 @@ def test_split_keeps_the_right_trees(tmp_path):
     assert ids["test"] == ["tree_3"]
 
 
+def test_parallel_loading_gives_the_same_trees(tmp_path):
+    npz, split_file = make_fake_dataset(str(tmp_path))
+    root = str(tmp_path)
+    for s in ["train", "val"]:
+        batches = list(make_loader(root, npz, split_file, s, batch_size=1, num_workers=2))
+        one_by_one = list(make_loader(root, npz, split_file, s, batch_size=1))
+        assert sorted(t for b in batches for t in b["tree_id"]) == sorted(t for b in one_by_one for t in b["tree_id"])
+        assert batches[0]["views"].shape == (1, 7, 3, H, W)
+    # val is never augmented, so parallel and one-by-one loading give the same pixels
+    val = next(iter(make_loader(root, npz, split_file, "val", batch_size=1, num_workers=2)))
+    assert torch.equal(val["views"][0], TreeDataset(root, npz, split_file, "val")[0]["views"])
+
+
 def test_only_training_is_augmented(tmp_path):
     npz, split_file = make_fake_dataset(str(tmp_path))
     root = str(tmp_path)

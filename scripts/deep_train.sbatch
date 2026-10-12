@@ -30,4 +30,4 @@ srun python scripts/train.py \
     --npz "$GROUP_DIR/processed/${NPZ:-sample_v1.npz}" \
     --split "$GROUP_DIR/processed/${SPLIT:-split_v1.json}" \
     --runs "$GROUP_DIR/runs" \
-    --model resnet --epochs 30 --batch-size 8 "$@"
+    --model resnet --epochs 30 --batch-size 8 --workers 8 "$@"

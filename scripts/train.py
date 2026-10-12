@@ -87,6 +87,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--radius-weight", type=float, default=0.0,
                    help="extra weight on the radius in the loss (0 = plain baseline)")
+    p.add_argument("--workers", type=int, default=0,
+                   help="CPU cores that load photos in parallel (0 = one at a time)")
     args = p.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -96,7 +98,7 @@ def main(argv=None):
     os.makedirs(run_dir, exist_ok=True)
 
     loaders = {s: make_loader(args.data_root, args.npz, args.split, s,
-                              batch_size=args.batch_size, seed=args.seed)
+                              batch_size=args.batch_size, seed=args.seed, num_workers=args.workers)
                for s in ["train", "val", "test"]}
     model = build_model(args.model).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
@@ -118,7 +120,7 @@ def main(argv=None):
         val = evaluate(model, loaders["val"], device)
         history.append({"epoch": epoch, "train_loss": total / len(loaders["train"]), **val})
         print(f"epoch {epoch:3d}  loss {history[-1]['train_loss']:.4f}  "
-              f"val DBH error {val['dbh_mae_cm']:.2f} cm", flush=True)
+              f"val DBH error {val['dbh_mae_cm']:.2f} cm  ({time.time() - start:.0f} s so far)", flush=True)
         if val["dbh_mae_cm"] < best_mae:  # keep the model that does best on the val trees
             best_mae, best_epoch = val["dbh_mae_cm"], epoch
             torch.save(model.state_dict(), os.path.join(run_dir, "best.pt"))
@@ -126,7 +128,7 @@ def main(argv=None):
     model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
     summary = {
         "model": args.model, "epochs": args.epochs, "batch_size": args.batch_size, "lr": args.lr,
-        "radius_weight": args.radius_weight,
+        "radius_weight": args.radius_weight, "workers": args.workers,
         "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "seconds": round(time.time() - start, 1), "best_epoch": best_epoch,
         "npz": args.npz,
