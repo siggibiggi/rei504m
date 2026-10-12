@@ -1,23 +1,26 @@
 import re
+import json
+import numpy as np
+import os
+import argparse
 
 def parse_xyz(s):
     v = dict(re.findall(r"([XYZ])=(\S+)", s))
     return [float(v["X"]), float(v["Y"]), float(v["Z"])]
 
-import json
-import numpy as np
-import os
-
-def resample_circles(circles_data, ground_level, expected_dbh, tree_id, num_circles=64):
+def resample_circles(circles_data, ground_level, expected_dbh, tree_id, num_circles=64, max_height=None):
     centers = np.array([parse_xyz(c['Centre']) for c in circles_data])
     normals = np.array([parse_xyz(c['Normal']) for c in circles_data])
     radii = np.array([c['Radius'] for c in circles_data])
     
     valid_idx = centers[:, 1] >= ground_level
+    if max_height is not None:
+        valid_idx = valid_idx & (centers[:, 1] <= max_height)
+        
     centers = centers[valid_idx]
 
     if len(centers) == 0:
-        raise ValueError(f"Tree {tree_id} has no circles at/above ground level ({ground_level}).")
+        raise ValueError(f"Tree {tree_id} has no circles at/above ground level ({ground_level}) within max height.")
         
     normals = normals[valid_idx]
     radii = radii[valid_idx]
@@ -61,7 +64,7 @@ def resample_circles(circles_data, ground_level, expected_dbh, tree_id, num_circ
         
     return circles_64
 
-def process_dataset(json_path, output_npz_path):
+def process_dataset(json_path, output_npz_path, max_height=None):
     print("Loading Trees.json...")
     with open(json_path, 'r') as f:
         data = json.load(f)
@@ -82,7 +85,7 @@ def process_dataset(json_path, output_npz_path):
         dbhs.append(tree['DBH'])
         ground_levels.append(tree['GroundLevel'])
         
-        circles_64 = resample_circles(tree['Circles'], tree['GroundLevel'], tree['DBH'], tree_id, num_circles=64)
+        circles_64 = resample_circles(tree['Circles'], tree['GroundLevel'], tree['DBH'], tree_id, num_circles=64, max_height=max_height)
         all_circles.append(circles_64)
         
         tree_poses = []
@@ -93,13 +96,9 @@ def process_dataset(json_path, output_npz_path):
 
             loc = parse_xyz(view["CameraLocation"])
             pose = [
-                loc[0],
-                loc[1],
-                loc[2],
-                view["RotationQuaternionW"],
-                view["RotationQuaternionX"],
-                view["RotationQuaternionY"],
-                view["RotationQuaternionZ"],
+                loc[0], loc[1], loc[2],
+                view["RotationQuaternionW"], view["RotationQuaternionX"],
+                view["RotationQuaternionY"], view["RotationQuaternionZ"],
             ]
             tree_poses.append(pose)
             
@@ -120,4 +119,10 @@ def process_dataset(json_path, output_npz_path):
     print("Done! Data contract fulfilled.")
 
 if __name__ == "__main__":
-    process_dataset('raw/Trees.json', 'processed/sample_v1.npz')
+    parser = argparse.ArgumentParser(description="Parse Orb dataset to NPZ.")
+    parser.add_argument("--trees", type=str, default="raw/Trees.json", help="Path to input Trees.json")
+    parser.add_argument("--out", type=str, default="processed/sample_v1.npz", help="Path for output .npz")
+    parser.add_argument("--max-height", type=float, default=None, help="Maximum height to clip the circles")
+    
+    args = parser.parse_args()
+    process_dataset(args.trees, args.out, max_height=args.max_height)
