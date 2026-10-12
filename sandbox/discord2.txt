@@ -1,0 +1,85 @@
+never mind i just read properly his email and said 4.2
+سكينة / Súkeyna / Soukaïna
+ — 
+28/09/2026, 20:51
+Hi hi guys, I was trying to make the tasks butttt... honestly, it's a bit hard to split the work so we can all code at the same time, because a lot of it depends on each other (the model needs the data, the data needs the parser... etc etc). So this is my suggestion to make it work in parallel:
+
+    we agree on a "data contract" (make some contract.md in the repo): how many circles per tree (not sure if we have to confirm with them beforehand, for example 64 until Orb answers), the array names and shapes, and where files go. This is not required by the course as far as i know, it is just to standarize, and we are in the same page.
+
+
+    Each of us works on our own branch (soukaina, oli, siggi whatever) in Siggi's repo. We merge to main only with a pull request that one other person checks.
+
+
+    The split (about the same work each):
+
+Óli (data)
+
+    Trees.json parser, then unit tests for it
+
+Clip and resample the circles to a fixed number, check DBH is correct within 1.1 mmSprint 2 documentsSiggi (model)
+
+    the pretrained ResNet backbone + overlap loss prototype
+
+DBH baseline model, tested on fake data firstMe (pipeline+data augmentation)
+
+    Dummy (fake) batch generator, so Siggi can start right away + data augmentation
+
+Data loader (samples split by tree) + the DEEP job script
+
+    so last days before the deadlines for example 13 to 15 Oct we merge everything and train the baseline on DEEP together. and hat's the Sprint 2 goal. It doesn't need to be accurate yet (we only have 30 trees), it just needs to run end to end.
+
+
+tell me your opinions please, or if this doesn't work for you, or you prefer another task, just tell me and we change it. Better to fix it now than on 14 Oct, so we can start to work right away
+سكينة / Súkeyna / Soukaïna
+ — 
+28/09/2026, 23:39
+btw what are your JSC usernames? I need them to give you access the our folder in $SCRATCH
+pummelpartychamp
+ — 
+29/09/2026, 11:11
+kjartansson2 I think
+pummelpartychamp
+ — 
+29/09/2026, 11:12
+lets do it
+سكينة / Súkeyna / Soukaïna
+ — 
+29/09/2026, 13:01
+I will add you this evening when I am done working
+Oli Gudbjartsson
+ — 
+29/09/2026, 15:11
+gubjartsson1
+Oli Gudbjartsson
+ — 
+29/09/2026, 15:11
+Sounds great
+سكينة / Súkeyna / Soukaïna
+ — 
+29/09/2026, 18:20
+a little update: our data folder on DEEP is ready, with the Orb data in raw/:
+/p/scratch/joaiml/rei504m_group3/data_bcc7993822f8
+
+Keep the folder name to us three, it's what keeps it private from the other groups
+You can't list rei504m_group3 itself, go straight to the full path above
+Run "umask 007" in the terminal before working there, so we can all edit each other's files
+@pummelpartychamp  you still have to accept the DEEP usage agreement in JuDoor, then log out and in again on Jupyter-JSC 
+Oli Gudbjartsson
+ — 
+29/09/2026, 19:31
+Awesome
+سكينة / Súkeyna / Soukaïna
+ — 
+30/09/2026, 20:08
+on my branch there are the dummy batches, augmentation and the data loader, and 12 tests passing. but tto plug everything together I need:
+
+@Oli Gudbjartsson 
+-processed/sample_v1.npz with the keys from the contract (tree_id, species, dbh, ground_level, circles, poses, image_paths)
+-save names and paths as normal string arrays, not objects!!
+-image paths relative to raw/, like images/tree_0_view_0.png
+-processed/split_v1.json with train, val, test
+
+@pummelpartychamp 
+-check your model takes the batch from make_dummy_batch as it is in my branch
+-and use view_mask, augmentation blanks out some views
+-and tell me what batch size fits on one V100 with 7 images of 640x360

@@ -1,0 +1,80 @@
+ check this
+
+SPRINT 2 DATA PREPARATION: TURN ORB'S RAW DATA INTO ONE CLEAN FILE
+REI504M, Group 3, Orb project
+User stories: US2 (parse Trees.json) and US3 (clip at ground level, resample to 64 circles)
+Target: ready around 8 October, so we can do the first full run around 10 October
+
+Data preparation job.txt
+9 KB
+@pummelpartychamp   .md to format and "beautify" the docuements that we are delivering
+Prompt: build the Sprint 2 documents in the Group 3 house style
+
+You are formatting the Sprint 2 documents for REI504M Cloud Computing and Big Data, Group 3 (project "Virtual Forest: Tree Parameter Prediction", client Orb ehf). Start from the course templates for the section structure and content, and apply the exact look of our Sprint 1 documents described below, so all sprints look like one consistent set.
+Document style guide (prompt for Sprint 2 documents).md
+12 KB
+It creats the cover, index and titles aesthetics etc.
+سكينة / Súkeyna / Soukaïna
+ — 
+04/10/2026, 13:53
+did you guys try what Morris said?
+سكينة / Súkeyna / Soukaïna
+ — 
+04/10/2026, 14:20
+it worked when i changed the parameters to this
+Image
+سكينة / Súkeyna / Soukaïna
+ — 
+04/10/2026, 16:11
+@Oli Gudbjartsson  do you know if training2654  is our group's or for everyone??
+btw @pummelpartychamp  you're not in training2654 yet
+سكينة / Súkeyna / Soukaïna
+ — 
+04/10/2026, 16:20
+so I can't add you to our folder
+@Oli Gudbjartsson our group folder on JURECA is ready and only us three have access, but you have to write the full path to acsess:
+/p/scratch/training2654/rei504m_group3/data_bcc7993822f8
+there are 3 folders now:
+raw: Orb dataset (Trees.json + images)
+processed: put sample_v1.npz and split_v1.json here
+runs: for the training results
+
+open it from a JURECA lab (Jupyter-JSC, System JURECA, project training2654). LoginNode partition is enough for files, it starts instantly and costs no GPU time
+type umask 007 in the terminal before making files, so we can all open them
+the old folder on DEEP is not visible anymore from JURECA, so use this one from now on
+سكينة / Súkeyna / Soukaïna
+ — 
+05/10/2026, 18:40
+@Oli Gudbjartsson i check with what u pushed in github, parser stops at KeyError 'Center'. in Trees.json it's "Centre" and it's a text like "X=0.080 Y=-1.538 Z=-0.113", same for CameraLocation. rotation is RotationQuaternionW/X/Y/Z. the txt I sent has a function for it
+@pummelpartychamp test_memory stops at KeyError 'images' on line 15, the key is 'views'. and btw it's an A100 40GB on JURECA now, not V100
+pummelpartychamp
+ — 
+06/10/2026, 09:26
+Okok
+Oli Gudbjartsson
+ — 
+06/10/2026, 13:44
+I am pretty sure it is for all  the members of the Orb groups
+He is showing us Microsoft Azure, Sigga is giving everyone a username and password
+Oli Gudbjartsson
+ — 
+06/10/2026, 14:09
+just a practical lesson so no worries (has no effect on the Industry project I think)
+سكينة / Súkeyna / Soukaïna
+ — 
+06/10/2026, 14:13
+I think (i repeat i thinkkk) it has to do with the hackaton only
+Oli Gudbjartsson
+ — 
+06/10/2026, 14:54
+Yeah could be, also the hackathon has a intro on 30th october and then is all weekend 31th october and 1st of november
+Not 31-2. like the email
+And for the Hackathon the groups are the same as in the industry project 😁
+سكينة / Súkeyna / Soukaïna
+ — 
+06/10/2026, 14:55
+okk that's good to know!! I will be in rkv those days!
+Oli Gudbjartsson
+ — 
+06/10/2026, 15:59
+Great
