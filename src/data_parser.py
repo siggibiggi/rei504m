@@ -76,9 +76,6 @@ def process_dataset(json_path, output_npz_path, max_height=None):
     
     for i, tree in enumerate(trees):
         tree_id = f"tree_{i}"
-
-        if tree_id == "tree_8":
-            continue
         
         tree_ids.append(tree_id)
         species.append(tree['Species'])
