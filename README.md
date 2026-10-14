@@ -86,7 +86,7 @@ numbers are rough. The same setting as run 2 on JURECA (NVIDIA A100) gave 8.33 c
 
 ## How it works, step by step
 
-Green steps are done. Blue steps are next.
+Green boxes with a solid border are done. White boxes with a dashed blue border are next.
 
 ```mermaid
 flowchart TB
@@ -103,8 +103,8 @@ flowchart TB
     S4 -.-> N2
     S5 -.-> N1
     S6 -.-> N3
-    classDef done fill:#E3F1E2,stroke:#4f8a4d,color:#1a1a1a
-    classDef next fill:#DDE9F6,stroke:#31708f,color:#1a1a1a
+    classDef done fill:#CDEBCD,stroke:#0ca30c,stroke-width:2px,color:#1a1a1a
+    classDef next fill:#ffffff,stroke:#2a78d6,stroke-width:2px,stroke-dasharray:6 4,color:#1a1a1a
     class S1,S2,S3,S4,S5,S6 done
     class N1,N2,N3 next
 ```
@@ -120,8 +120,8 @@ flowchart LR
     SP3["Sprint 3, next<br/>(until 5 Nov)<br/><br/>Stable DBH reading<br/>Camera positions and depth maps<br/>Faster loading, repeated runs"]
     SP4["Sprint 4<br/>(until 12 Nov)<br/><br/>GPU speed and cloud cost<br/>Final report, handover to Orb"]
     SP1 --> SP2 --> SP3 --> SP4
-    classDef done fill:#E3F1E2,stroke:#4f8a4d,color:#1a1a1a
-    classDef next fill:#DDE9F6,stroke:#31708f,color:#1a1a1a
+    classDef done fill:#CDEBCD,stroke:#0ca30c,stroke-width:2px,color:#1a1a1a
+    classDef next fill:#ffffff,stroke:#2a78d6,stroke-width:2px,stroke-dasharray:6 4,color:#1a1a1a
     class SP1,SP2 done
     class SP3,SP4 next
 ```
