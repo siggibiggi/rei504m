@@ -90,12 +90,12 @@ Green steps are done. Blue steps are next.
 
 ```mermaid
 flowchart TB
-    S1["1. Read Orb's data<br/>Trees.json to one clean data file,<br/>keep ±1.3 m around breast height,<br/>64 circles per tree<br/>src/data_parser.py"]
-    S2["2. Split the trees<br/>leave out two-stem trees,<br/>80% train, 10% validation, 10% test<br/>src/create_split.py"]
-    S3["3. Load the photos<br/>7 photos per tree, small random changes<br/>so the model learns more from each tree<br/>src/data/loader.py, augment.py"]
-    S4["4. The model<br/>the same image network (ResNet18)<br/>looks at each photo, then all 7 are combined<br/>src/model.py"]
-    S5["5. Train and measure<br/>DBH error in cm, compared<br/>with guessing the average<br/>scripts/train.py, src/metrics.py"]
-    S6["6. Run on the supercomputer<br/>Slurm jobs on DEEP and JURECA<br/>scripts/*.sbatch"]
+    S1["Step 1: Read Orb's data<br/>Trees.json to one clean data file,<br/>keep ±1.3 m around breast height,<br/>64 circles per tree<br/>src/data_parser.py"]
+    S2["Step 2: Split the trees<br/>leave out two-stem trees,<br/>80% train, 10% validation, 10% test<br/>src/create_split.py"]
+    S3["Step 3: Load the photos<br/>7 photos per tree, small random changes<br/>so the model learns more from each tree<br/>src/data/loader.py, augment.py"]
+    S4["Step 4: The model<br/>the same image network (ResNet18)<br/>looks at each photo, then all 7 are combined<br/>src/model.py"]
+    S5["Step 5: Train and measure<br/>DBH error in cm, compared<br/>with guessing the average<br/>scripts/train.py, src/metrics.py"]
+    S6["Step 6: Run on the supercomputer<br/>Slurm jobs on DEEP and JURECA<br/>scripts/*.sbatch"]
     N1["Next: read the DBH exactly<br/>at breast height"]
     N2["Next: give the model the camera<br/>positions and depth maps"]
     N3["Next: faster data loading,<br/>repeated runs, GPU speed tests"]
