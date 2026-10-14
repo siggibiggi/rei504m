@@ -172,6 +172,9 @@ flowchart LR
 
 ## Run it yourself
 
+For a step-by-step guide to running everything on JSC, with what each command does and what to
+do when something goes wrong, see **[docs/JSC_GUIDE.md](docs/JSC_GUIDE.md)**.
+
 The repository is private, so a group member must add your GitHub account to it first. When
 `git clone` asks for a username and password, type your GitHub username, and paste a personal
 access token as the password (GitHub, Settings, Developer settings, Personal access tokens). A
@@ -260,6 +263,7 @@ Good to know:
 | `scripts/*.sbatch` | Step 6: jobs for the DEEP and JURECA supercomputers |
 | `tests/` | 28 automatic tests |
 | `DATA_CONTRACT.md` | The agreed format of the data passed from one step of the pipeline to the next |
+| `docs/JSC_GUIDE.md` | Step-by-step guide to running the whole pipeline on JSC |
 | `docs/images/` | Pictures used in this README |
 
 ---
