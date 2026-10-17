@@ -16,6 +16,7 @@ import torch
 import torch.nn as nn
 from data.loader import make_loader
 from metrics import batch_errors, dbh_from_circles, guess_average, summarise
+from model import overlap_loss
 
 K = 64  # circles per tree (contract section 2)
 
@@ -47,16 +48,14 @@ def build_model(name):
     return TreeDBHModel(num_circles=K)
 
 
-def loss_fn(pred, batch, dbh_weight=1.0, radius_weight=0.0):
-    """Baseline loss: how far the predicted circles and DBH are from the true ones.
-
-    radius_weight > 0 pushes extra on the thickness, which matters most to Orb.
-    0 keeps the plain baseline.
-    """
+def loss_fn(pred, batch, dbh_weight=1.0, radius_weight=0.0, overlap_weight=0.0):
     circle_loss = nn.functional.smooth_l1_loss(pred, batch["circles"])
     dbh_loss = nn.functional.l1_loss(dbh_from_circles(pred), batch["dbh"])
     radius_loss = nn.functional.l1_loss(pred[..., 6], batch["circles"][..., 6])
-    return circle_loss + dbh_weight * dbh_loss + radius_weight * radius_loss
+    loss = circle_loss + dbh_weight * dbh_loss + radius_weight * radius_loss
+    if overlap_weight > 0.0:
+        loss = loss + overlap_weight * overlap_loss(pred)
+    return loss
 
 
 def to_device(batch, device):
@@ -87,6 +86,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--radius-weight", type=float, default=0.0,
                    help="extra weight on the radius in the loss (0 = plain baseline)")
+    p.add_argument("--overlap-weight", type=float, default=0.0,
+                   help="weight for adjacent circle overlap penalty")
     p.add_argument("--workers", type=int, default=0,
                    help="CPU cores that load photos in parallel (0 = one at a time)")
     args = p.parse_args(argv)
@@ -112,7 +113,8 @@ def main(argv=None):
         for batch in loaders["train"]:
             batch = to_device(batch, device)
             loss = loss_fn(model(batch["views"], batch["view_mask"]), batch,
-                           radius_weight=args.radius_weight)
+                           radius_weight=args.radius_weight,
+                           overlap_weight=args.overlap_weight)
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -121,14 +123,14 @@ def main(argv=None):
         history.append({"epoch": epoch, "train_loss": total / len(loaders["train"]), **val})
         print(f"epoch {epoch:3d}  loss {history[-1]['train_loss']:.4f}  "
               f"val DBH error {val['dbh_mae_cm']:.2f} cm  ({time.time() - start:.0f} s so far)", flush=True)
-        if val["dbh_mae_cm"] < best_mae:  # keep the model that does best on the val trees
+        if val["dbh_mae_cm"] < best_mae:
             best_mae, best_epoch = val["dbh_mae_cm"], epoch
             torch.save(model.state_dict(), os.path.join(run_dir, "best.pt"))
 
     model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
     summary = {
         "model": args.model, "epochs": args.epochs, "batch_size": args.batch_size, "lr": args.lr,
-        "radius_weight": args.radius_weight, "workers": args.workers,
+        "radius_weight": args.radius_weight, "overlap_weight": args.overlap_weight, "workers": args.workers,
         "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "seconds": round(time.time() - start, 1), "best_epoch": best_epoch,
         "npz": args.npz,
