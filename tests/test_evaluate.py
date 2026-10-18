@@ -7,6 +7,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
+import numpy as np
 import pytest
 import torch
 from test_loader import make_fake_dataset
@@ -40,14 +41,21 @@ def test_breakdown_numbers():
 
 def test_refuses_to_run_without_gpu(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match="No GPU"):
         evaluate.main(["--run", str(tmp_path), "--data-root", str(tmp_path),
                        "--npz", "x.npz", "--split", "x.json"])
 
 
 def test_evaluation_matches_training(tmp_path):
     root = str(tmp_path)
-    npz, split = make_fake_dataset(root)
+    npz, split = make_fake_dataset(root, n_trees=12)
+    # two species and several trees per split, so a wrong species map or baseline shows up
+    d = dict(np.load(npz))
+    d["species"] = np.array(["pine", "birch"] * 6)
+    np.savez(npz, **d)
+    ids = [f"tree_{t}" for t in range(12)]
+    with open(split, "w") as f:
+        json.dump({"train": ids[:6], "val": ids[6:9], "test": ids[9:]}, f)
     summary = train.main(["--data-root", root, "--npz", npz, "--split", split,
                           "--runs", os.path.join(root, "runs"), "--model", "tiny",
                           "--epochs", "1", "--batch-size", "2"])
@@ -60,9 +68,13 @@ def test_evaluation_matches_training(tmp_path):
         assert b["model"] == "tiny"  # read from summary.json
         # the same model on the same trees gives the number training reported
         assert math.isclose(b["all"]["dbh_mae_cm"], summary[s]["dbh_mae_cm"], rel_tol=1e-4)
-        assert b["by_species"]["fake"]["trees"] == 1
+        assert b["all"]["trees"] == summary[s]["trees"] == 3
+        # guessing the average gives the same number as in train.py
+        assert math.isclose(b["all"]["guess_mae_cm"], summary["guess_average"][s]["dbh_mae_cm"], rel_tol=1e-4)
         with open(os.path.join(run_dir, f"predictions_{s}.csv")) as f:
             rows = list(csv.DictReader(f))
-        assert len(rows) == 1 and rows[0]["species"] == "fake"
-        assert math.isclose(float(rows[0]["error_cm"]),
-                            float(rows[0]["pred_dbh_cm"]) - float(rows[0]["true_dbh_cm"]), abs_tol=2e-3)
+        assert len(rows) == 3
+        for r in rows:  # trees with an even number are pine, odd ones birch
+            assert r["species"] == ("pine" if int(r["tree_id"].split("_")[1]) % 2 == 0 else "birch")
+            assert math.isclose(float(r["error_cm"]), float(r["pred_dbh_cm"]) - float(r["true_dbh_cm"]), abs_tol=2e-3)
+        assert sum(g["trees"] for g in b["by_species"].values()) == 3

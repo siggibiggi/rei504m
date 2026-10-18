@@ -107,7 +107,8 @@ def main(argv=None):
     p.add_argument("--data-root", required=True, help="folder the image paths start from")
     p.add_argument("--npz", required=True)
     p.add_argument("--split", required=True)
-    p.add_argument("--splits", nargs="+", default=["test", "val"])
+    p.add_argument("--splits", nargs="+", choices=["test", "val"], default=["test", "val"],
+                   help="train is left out: its loader shuffles and augments the photos")
     p.add_argument("--model", choices=["tiny", "resnet"], default=None,
                    help="default: the model named in the run's summary.json")
     p.add_argument("--batch-size", type=int, default=16)
@@ -127,7 +128,7 @@ def main(argv=None):
             summary = json.load(f)
     name = args.model or summary.get("model", "resnet")
     model = build_model(name).to(device)
-    model.load_state_dict(torch.load(os.path.join(args.run, "best.pt"), map_location=device))
+    model.load_state_dict(torch.load(os.path.join(args.run, "best.pt"), map_location=device, weights_only=True))
 
     d = np.load(args.npz)
     species = dict(zip(d["tree_id"].tolist(), d["species"].tolist()))
@@ -141,6 +142,9 @@ def main(argv=None):
         loader = make_loader(args.data_root, args.npz, args.split, split,
                              batch_size=args.batch_size, num_workers=args.workers)
         rows = predict(model, loader, device, species)
+        if not rows:
+            print(f"\n{split.upper()}: no trees in this split, skipped", flush=True)
+            continue
         result = {"run": args.run, "split": split, "model": name, "guess_dbh_cm": guess_cm,
                   "size_edges_cm": list(SIZE_EDGES_CM), **breakdown(rows, guess_cm)}
 
@@ -155,9 +159,12 @@ def main(argv=None):
         print(f"\n{split.upper()} ({a['trees']} trees): DBH MAE {a['dbh_mae_cm']:.2f} cm, RMSE {a['dbh_rmse_cm']:.2f} cm, "
               f"within 3 cm {a['dbh_within_3cm_pct']:.0f}%, bias {a['bias_cm']:+.2f} cm", flush=True)
         if split in summary:  # the same model on the same trees must give the number training reported
-            reported = summary[split]["dbh_mae_cm"]
-            same = abs(reported - a["dbh_mae_cm"]) < 0.01
-            print(f"  training reported {reported:.2f} cm: {'same' if same else 'DIFFERENT, check the data files'}")
+            reported = summary[split]
+            same = abs(reported["dbh_mae_cm"] - a["dbh_mae_cm"]) < 0.01 and reported["trees"] == a["trees"]
+            print(f"  training reported {reported['dbh_mae_cm']:.2f} cm on {reported['trees']} trees: "
+                  f"{'same' if same else 'DIFFERENT, check the data files'}")
+            if os.path.basename(summary.get("npz", args.npz)) != os.path.basename(args.npz):
+                print(f"  note: training used {summary['npz']}")
         print_table(f"{split.upper()} by species", result["by_species"])
         print_table(f"{split.upper()} by tree size (true DBH)", result["by_size"])
     print(f"\nResults in {args.run}", flush=True)

@@ -22,6 +22,8 @@
 module load Stages/2024 GCCcore/.12.3.0 PyTorch/2.1.2 torchvision/0.16.2
 
 umask 007
+# give srun all the CPU cores asked for above, so the 8 photo loaders run in parallel
+export SRUN_CPUS_PER_TASK=$SLURM_CPUS_PER_TASK
 srun python scripts/evaluate.py \
     --run "$GROUP_DIR/runs/$RUN" \
     --data-root "${DATA_ROOT:-$GROUP_DIR/raw}" \
