@@ -1,15 +1,16 @@
 """Do Orb's camera numbers line up with the photos? (Orb's new dataset, 22 October 2026)
 
-Takes one tree from Orb's .tar, draws its true trunk into each of the 7 photos using the camera
-position, rotation and lens from Trees.json, and compares the drawing with Orb's trunk mask.
-Unreal Engine has its own axis rules, so many ways of reading the camera rotation are tried.
-The one where the drawn trunk matches the mask best wins. If it matches well, the lens and the
-masks can be used to measure the trunk, by the model or by plain geometry.
+Takes a few trees from Orb's .tar, draws their true trunks into the 7 photos using the camera
+position, rotation and lens from Trees.json, and compares the drawing with Orb's trunk masks.
+Unreal Engine has its own axis rules, so every way of reading the camera rotation is tried.
+Readings that draw the same picture are grouped, and every different picture is scored by how
+well it covers the masks (IoU), over all the trees together, so camera noise averages out.
 
-Run on a DEEP or JURECA login node (one tree, about a minute, no GPU needed):
+Run on a DEEP or JURECA login node (three trees, a few minutes, no GPU needed):
   python scripts/check_projection.py --tar /p/project1/training2654/orb/dataset_oct21.tar \
-      --trees $GROUP_DIR/raw/orb_oct21/Saved/dataset_oct21/Trees.json --tree 0
-The picture and the numbers are saved in ~/projection_check, so Jupyter can open them.
+      --trees $GROUP_DIR/raw/orb_oct21/Saved/dataset_oct21/Trees.json --tree 0 1 2
+The first run also saves an index of the .tar (where every file sits in it), so later runs read
+the files directly. Pictures, numbers and the index are saved in ~/projection_check.
 """
 import argparse
 import io
@@ -29,9 +30,12 @@ AXES = [s * np.eye(3)[i] for i in range(3) for s in (1, -1)]
 # camera frame: which local axis looks forward, which points to the image right, which to the image bottom
 CAMERA_AXES = [(f, r, d) for f in AXES for r in AXES for d in AXES
                if abs(f @ r) < 0.5 and abs(f @ d) < 0.5 and abs(r @ d) < 0.5]
-# the quaternion's x, y, z may be written in another axis order or sign than the positions
+# the quaternion's x, y, z may come in another axis order or sign than the positions.
+# (Flipping all three signs is the same as reading the rotation the other way round, so that is covered too.)
 QUAT_VARIANTS = [(p, s) for p in itertools.permutations(range(3)) for s in itertools.product((1, -1), repeat=3)]
-RING = 32  # points per trunk circle
+RING = 32         # points per trunk circle
+MAX_JUMP = 0.5    # metres; a bigger step between circles means two stems, which are not joined in the drawing
+CLOSE = 0.01      # two different pictures closer than this in IoU cannot be told apart
 
 
 def axis_name(v):
@@ -50,16 +54,14 @@ def quat_to_matrix(w, x, y, z):
 class Convention:
     """One way of reading Orb's camera rotation."""
 
-    def __init__(self, quat, transpose, axes):
+    def __init__(self, quat, axes):
         self.perm, self.signs = quat
-        self.transpose = transpose
         self.f, self.r, self.d = axes
 
     def rotation(self, view):
         """Camera-to-world rotation of one view."""
         v = np.array([view["RotationQuaternionX"], view["RotationQuaternionY"], view["RotationQuaternionZ"]])
-        R = quat_to_matrix(view["RotationQuaternionW"], *(v[list(self.perm)] * self.signs))
-        return R.T if self.transpose else R
+        return quat_to_matrix(view["RotationQuaternionW"], *(v[list(self.perm)] * self.signs))
 
     def project(self, points, view):
         """World points [..., 3] -> pixel columns, pixel rows and depth in front of the camera (m)."""
@@ -68,30 +70,35 @@ class Convention:
         safe = np.where(depth > 1e-3, depth, np.nan)
         return view["fx"] * (cam @ self.r) / safe + view["cx"], view["fy"] * (cam @ self.d) / safe + view["cy"], depth
 
+    def right_handed(self):
+        """A normal camera: right x down = forward (in a right-handed world, as DATA_CONTRACT.md says)."""
+        return bool(np.allclose(np.cross(self.r, self.d), self.f))
+
     def complexity(self):
-        """Lower = fewer twists from reading the numbers as written; breaks ties between equal fits."""
-        return int(self.perm != (0, 1, 2)) + sum(s < 0 for s in self.signs) + int(self.transpose)
+        """Lower = fewer twists from reading the numbers as written; picks the name of a group."""
+        return int(self.perm != (0, 1, 2)) + sum(s < 0 for s in self.signs)
 
     def describe(self):
         order = "xyz" if self.perm == (0, 1, 2) else "".join("xyz"[i] for i in self.perm)
         signs = "".join("+" if s > 0 else "-" for s in self.signs)
-        return (f"rotation {'world-to-camera' if self.transpose else 'camera-to-world'}, quaternion x,y,z read as "
-                f"{order} with signs {signs}; camera looks along {axis_name(self.f)}, image right is "
-                f"{axis_name(self.r)}, image down is {axis_name(self.d)} (camera's own axes)")
+        return (f"quaternion x,y,z read as {order} with signs {signs}; camera looks along {axis_name(self.f)}, "
+                f"image right is {axis_name(self.r)}, image down is {axis_name(self.d)} (camera's own axes)")
 
 
-ALL_CONVENTIONS = [Convention(q, t, a) for q in QUAT_VARIANTS for t in (False, True) for a in CAMERA_AXES]
+ALL_CONVENTIONS = [Convention(q, a) for q in QUAT_VARIANTS for a in CAMERA_AXES]
 
 
-def read_tree(record):
-    """Trunk circles and the 7 cameras of one Trees.json element, as numbers."""
-    centres = np.array([parse_xyz(c["Centre"]) for c in record["Circles"]])
-    normals = np.array([parse_xyz(c["Normal"]) for c in record["Circles"]])
-    radii = np.array([c["Radius"] for c in record["Circles"]])
-    views = []
-    for v in record["Views"]:
-        views.append({**v, "position": np.array(parse_xyz(v["CameraLocation"]))})
-    return centres, normals, radii, views
+class Tree:
+    """True trunk circles, the 7 cameras, and the masks of one tree."""
+
+    def __init__(self, number, record):
+        self.number, self.record = number, record
+        self.centres = np.array([parse_xyz(c["Centre"]) for c in record["Circles"]])
+        self.normals = np.array([parse_xyz(c["Normal"]) for c in record["Circles"]])
+        self.radii = np.array([c["Radius"] for c in record["Circles"]])
+        self.views = [{**v, "position": np.array(parse_xyz(v["CameraLocation"]))} for v in record["Views"]]
+        self.rings = rings(self.centres, self.normals, self.radii)
+        self.photos, self.masks = [], []
 
 
 def rings(centres, normals, radii, n=RING):
@@ -128,17 +135,22 @@ def convex_hull(points):
     return lower[:-1] + upper[:-1]
 
 
-def silhouette(ring_points, view, conv, shape, scale=1.0):
+def silhouette(tree_rings, view, conv, shape, scale=1.0, centres=None):
     """Where the true trunk lands in the photo: a filled shape, one piece between each pair of circles."""
     h, w = shape
     img = Image.new("1", (w, h), 0)
     draw = ImageDraw.Draw(img)
-    u, v, depth = conv.project(ring_points, view)
-    for i in range(len(ring_points) - 1):
+    u, v, depth = conv.project(tree_rings, view)
+    u, v = u * scale, v * scale
+    for i in range(len(tree_rings) - 1):
         if (depth[i:i + 2] < 0.05).any():
             continue
-        pts = np.stack([u[i:i + 2].ravel(), v[i:i + 2].ravel()], axis=1) * scale
-        hull = convex_hull(np.clip(pts, -1e4, 1e4).round(1))
+        if centres is not None and np.linalg.norm(centres[i + 1] - centres[i]) > MAX_JUMP:
+            continue  # two stems: do not draw a bridge between them
+        uu, vv = u[i:i + 2].ravel(), v[i:i + 2].ravel()
+        if uu.max() < 0 or uu.min() > w or vv.max() < 0 or vv.min() > h:
+            continue  # this piece is outside the photo
+        hull = convex_hull(np.clip(np.stack([uu, vv], axis=1), -1e4, 1e4).round(1))
         if len(hull) >= 3:
             draw.polygon(hull, fill=1)
     return np.array(img, dtype=bool)
@@ -149,64 +161,152 @@ def iou(a, b):
     return (a & b).sum() / union if union else 0.0
 
 
-def centre_score(centres, views, masks, conv, min_points=5):
-    """Quick test: of the trunk centre points that land in the photo, the share on the mask.
+def centre_score(trees, conv, min_points=5):
+    """Quick test: of the trunk centre points that land in a photo, the share on the mask.
 
     Read right, every visible centre point is on the mask. Most of a trunk is above the photo,
-    so only the points inside the photo count, and at least min_points of them, so that one
-    lucky point cannot win.
+    so only points inside the photo count, and at least min_points, so one lucky point cannot win.
     """
     hits = []
-    for view, mask in zip(views, masks):
-        u, v, depth = conv.project(centres, view)
-        h, w = mask.shape
-        ok = (depth > 0.05) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
-        on = mask[v[ok].astype(int), u[ok].astype(int)].sum()
-        hits.append(on / max(ok.sum(), min_points))
+    for t in trees:
+        for view, mask in zip(t.views, t.masks):
+            u, v, depth = conv.project(t.centres, view)
+            h, w = mask.shape
+            ok = (depth > 0.05) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+            hits.append(mask[v[ok].astype(int), u[ok].astype(int)].sum() / max(ok.sum(), min_points))
     return float(np.mean(hits))
 
 
-def upright(conv, views):
-    """True if 'image down' points down in the world (y is up in Orb's files) for every view."""
-    return all((conv.rotation(v) @ conv.d)[1] < 0 for v in views)
+def upright(conv, trees):
+    """True if 'image down' points down in the world (y is up in Orb's files) in every view."""
+    return all((conv.rotation(v) @ conv.d)[1] < 0 for t in trees for v in t.views)
 
 
-def search(centres, normals, radii, views, masks, keep=12, scale=0.5, max_full=96):
-    """Tries every way of reading the camera; returns the best ones by IoU of drawn trunk and mask."""
-    scored = sorted(((centre_score(centres, views, masks, c), c) for c in ALL_CONVENTIONS), key=lambda sc: -sc[0])
-    cut = max(0.5, 0.9 * scored[0][0])  # only readings that put the trunk centre on the mask are drawn in full
-    quick = [c for s, c in scored if s >= cut][:max_full] or [c for _, c in scored[:keep]]
-    pts = rings(centres, normals, radii)
-    small = [np.array(Image.fromarray(m).resize((int(m.shape[1] * scale), int(m.shape[0] * scale)), Image.NEAREST))
-             for m in masks]
-    results = []
-    for conv in quick:
-        per_view = [iou(silhouette(pts, v, conv, s.shape, scale), s) for v, s in zip(views, small)]
-        results.append((float(np.mean(per_view)), conv, per_view))
-    # equally good readings: prefer an upright camera, then the fewest twists
-    results.sort(key=lambda r: (-round(r[0], 3), not upright(r[1], views), r[1].complexity()))
-    return results[:keep], len(quick)
+def picture_key(conv, trees):
+    """Readings that put a set of test points on the same pixels draw the same picture."""
+    rng = np.random.default_rng(0)
+    keys = []
+    for t in trees:
+        probe = t.centres[np.argmin(np.abs(t.centres[:, 1]))] + rng.uniform(-0.5, 0.5, (8, 3))
+        for view in t.views:
+            u, v, _ = conv.project(probe, view)
+            keys.append(np.nan_to_num(np.round(np.stack([u, v]) / 2), nan=-1e9))
+    return np.concatenate(keys, axis=None).tobytes()
 
 
-def read_from_tar(tar_path, wanted):
-    """Reads a few files from the .tar by name ending, without unpacking it."""
-    found = {}
-    with tarfile.open(tar_path, "r:") as tf:
+def score(conv, trees, masks, scale):
+    """IoU per tree (mean over its views) and over all trees."""
+    per_tree = [float(np.mean([iou(silhouette(t.rings, v, conv, masks[t.number, k].shape, scale, t.centres),
+                                   masks[t.number, k]) for k, v in enumerate(t.views)])) for t in trees]
+    return float(np.mean(per_tree)), per_tree
+
+
+def kind(r):
+    return ("right way up" if r["upright"] else "upside down") + ", " + ("normal" if r["right_handed"] else "mirrored")
+
+
+def search(trees, scale=0.5, final=8):
+    """Scores every different picture the camera readings can draw; best first.
+
+    All pictures are scored on half-size masks. The best `final` ones, and the best of each kind of camera,
+    are scored again at full size, because half size squeezes the gaps between near-twins.
+    """
+    scored = [(centre_score(trees, c), c) for c in ALL_CONVENTIONS]
+    cut = max(0.5, 0.9 * max(s for s, _ in scored))
+    groups = {}
+    for s, c in scored:
+        if s >= cut:
+            groups.setdefault(picture_key(c, trees), []).append(c)
+    small = {(t.number, k): np.array(Image.fromarray(m).resize((int(m.shape[1] * scale), int(m.shape[0] * scale)),
+                                                                Image.NEAREST))
+             for t in trees for k, m in enumerate(t.masks)}
+    first = []
+    for members in groups.values():
+        conv = min(members, key=lambda c: c.complexity())  # the plainest name for this picture
+        first.append({"iou": score(conv, trees, small, scale)[0], "conv": conv, "readings": len(members),
+                      "upright": upright(conv, trees), "right_handed": conv.right_handed()})
+    first.sort(key=lambda r: -r["iou"])
+    again, seen = first[:final], set()
+    for r in first:
+        if kind(r) not in seen:
+            seen.add(kind(r))
+            if r not in again:
+                again.append(r)
+    full = {(t.number, k): m for t in trees for k, m in enumerate(t.masks)}
+    for r in again:
+        r["iou"], r["per_tree"] = score(r["conv"], trees, full, 1.0)
+    again.sort(key=lambda r: -r["iou"])
+    return again, len(scored), len(groups)
+
+
+def verdict(results):
+    """Is the winner clear? And which kinds of camera (right way up or not, normal or mirrored) fit best?"""
+    best = results[0]
+    runner = results[1] if len(results) > 1 else None
+    kinds = {}
+    for r in results:
+        kinds.setdefault(kind(r), r)
+    clear = runner is None or best["iou"] - runner["iou"] >= CLOSE
+    return clear, runner, kinds
+
+
+def tar_index(tar_path, cache):
+    """Where every file sits in the .tar (start, size). Built once (one pass over the headers), then reused."""
+    st = os.stat(tar_path)
+    if os.path.exists(cache):
+        with open(cache) as f:
+            idx = json.load(f)
+        if idx["size"] == st.st_size and idx["mtime"] == int(st.st_mtime):
+            return idx["files"]
+    print("building the .tar index (only the first time) ...", flush=True)
+    files = {}
+    # unbuffered: read only the 512-byte headers and jump over the photos, not the whole 12 GB
+    with open(tar_path, "rb", buffering=0) as raw, tarfile.open(fileobj=raw, mode="r:") as tf:
         for m in tf:
-            for name in wanted:
-                if name not in found and m.name.endswith("/" + name):
-                    found[name] = tf.extractfile(m).read()
-            if len(found) == len(wanted):
-                break
-    missing = [n for n in wanted if n not in found]
-    if missing:
-        sys.exit(f"not found in the .tar: {missing}")
-    return found
+            if m.isfile():
+                files[m.name] = [m.offset_data, m.size]
+    with open(cache, "w") as f:
+        json.dump({"tar": tar_path, "size": st.st_size, "mtime": int(st.st_mtime), "files": files}, f)
+    return files
+
+
+def read_files(tar_path, index, names):
+    """Reads files from the .tar by their name inside the dataset folder, for example images/tree_0_view_0.png."""
+    prefixes = {k[:-len("Trees.json")] for k in index if k.endswith("Trees.json")} or {""}
+    out = {}
+    with open(tar_path, "rb", buffering=0) as f:
+        for name in names:
+            key = next((p + name for p in prefixes if p + name in index), None)
+            if key is None:
+                key = next((k for k in index if k == name or k.endswith("/" + name)), None)
+            if key is None:
+                sys.exit(f"not found in the .tar: {name}")
+            start, size = index[key]
+            f.seek(start)
+            out[name] = f.read(size)
+    return out
+
+
+def load_mask(data, view):
+    """Orb's trunk mask as True/False. Works for 0/255, 0/1 and coloured masks."""
+    arr = np.array(Image.open(io.BytesIO(data)))
+    if arr.ndim == 3:
+        arr = arr[..., :3].max(axis=2)
+    if arr.max() == 0:
+        sys.exit(f"empty mask: {view['TrunkMask']}")
+    mask = arr > arr.max() / 2
+    if mask.shape != (round(2 * view["cy"]), round(2 * view["cx"])):
+        print(f"  note: {view['TrunkMask']} is {mask.shape[1]} x {mask.shape[0]}, "
+              f"the lens says {2 * view['cx']:.0f} x {2 * view['cy']:.0f}")
+    return mask
 
 
 def overlay(photo, mask, sil, ring_bh, view, conv, label):
     """Photo with Orb's mask in green, the drawn trunk outline in red and the breast-height circle in yellow."""
-    img = np.asarray(photo.convert("RGB")).astype(float)
+    photo = photo.convert("RGB")
+    if photo.size != (mask.shape[1], mask.shape[0]):
+        photo = photo.resize((mask.shape[1], mask.shape[0]))
+    img = np.asarray(photo).astype(float)
     img[mask] = 0.55 * img[mask] + 0.45 * np.array([0, 255, 0])
     inner = sil & np.roll(sil, 2, 0) & np.roll(sil, -2, 0) & np.roll(sil, 2, 1) & np.roll(sil, -2, 1)
     img[sil & ~inner] = [255, 0, 0]
@@ -222,56 +322,75 @@ def overlay(photo, mask, sil, ring_bh, view, conv, label):
     return out
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser()
-    p.add_argument("--tar", required=True, help="Orb's .tar file")
-    p.add_argument("--trees", required=True, help="Trees.json taken out of the .tar")
-    p.add_argument("--tree", type=int, default=0, help="number of the tree to check (tree_<n>)")
-    p.add_argument("--out", default=os.path.expanduser("~/projection_check"))
-    args = p.parse_args(argv)
-
-    with open(args.trees) as f:
-        record = json.load(f)["Elements"][args.tree]
-    centres, normals, radii, views = read_tree(record)
-    names = [v["Image"] for v in views] + [v["TrunkMask"] for v in views]
-    print(f"tree_{args.tree}: {record['Species']}, DBH {100 * record['DBH']:.1f} cm, {len(centres)} circles, "
-          f"{len(views)} views. Reading its photos and masks from the .tar ...", flush=True)
-    files = read_from_tar(args.tar, names)
-    photos = [Image.open(io.BytesIO(files[v["Image"]])) for v in views]
-    masks = [np.array(Image.open(io.BytesIO(files[v["TrunkMask"]])).convert("L")) > 127 for v in views]
-    print(f"photo size {photos[0].size[0]} x {photos[0].size[1]}, mask covers "
-          + ", ".join(f"{100 * m.mean():.1f}%" for m in masks) + " of each view", flush=True)
-
-    top, drawn = search(centres, normals, radii, views, masks)
-    print(f"\nTried {len(ALL_CONVENTIONS)} ways of reading the camera, {drawn} of them drawn in full. Best matches "
-          "(IoU = overlap of drawn trunk and Orb's mask, 1.00 = perfect):")
-    for i, (score, conv, per_view) in enumerate(top[:5], 1):
-        print(f"  {i}. IoU {score:.3f}{'' if upright(conv, views) else ' (camera upside down)'}: {conv.describe()}")
-    score, conv, _ = top[0]
-    ties = sum(1 for s, _, _ in top if abs(s - score) < 0.005)
-    print(f"  ({ties} of the best readings are equally good; they draw the same picture)")
-
-    pts = rings(centres, normals, radii)
-    bh = int(np.argmin(np.abs(centres[:, 1])))  # circle nearest breast height (y = 0)
-    os.makedirs(args.out, exist_ok=True)
-    tiles, full = [], []
-    for k, (view, photo, mask) in enumerate(zip(views, photos, masks)):
-        sil = silhouette(pts, view, conv, mask.shape)
-        full.append(iou(sil, mask))
-        tiles.append(overlay(photo, mask, sil, pts[bh], view, conv, f"view {k}   IoU {full[-1]:.2f}"))
+def save_picture(tree, conv, path):
+    tiles, ious = [], []
+    bh = int(np.argmin(np.abs(tree.centres[:, 1])))  # circle nearest breast height (y = 0)
+    for k, (view, photo, mask) in enumerate(zip(tree.views, tree.photos, tree.masks)):
+        sil = silhouette(tree.rings, view, conv, mask.shape, centres=tree.centres)
+        ious.append(iou(sil, mask))
+        tiles.append(overlay(photo, mask, sil, tree.rings[bh], view, conv, f"tree_{tree.number} view {k}   IoU {ious[-1]:.2f}"))
     sheet = Image.new("RGB", (4 * 640, 2 * 360), (30, 30, 30))
     for k, t in enumerate(tiles):
         sheet.paste(t, ((k % 4) * 640, (k // 4) * 360))
     ImageDraw.Draw(sheet).text((3 * 640 + 10, 360 + 20), "green = Orb's trunk mask\nred = true trunk drawn with the camera"
                                "\nyellow = true circle at breast height", fill=(255, 255, 255))
-    picture = os.path.join(args.out, f"tree_{args.tree}_projection.png")
-    sheet.save(picture)
-    print("\nFull-size IoU per view: " + ", ".join(f"{x:.2f}" for x in full) + f"  (mean {np.mean(full):.3f})")
-    with open(os.path.join(args.out, f"tree_{args.tree}_projection.json"), "w") as f:
-        json.dump({"tree": args.tree, "species": record["Species"], "dbh_cm": 100 * record["DBH"],
-                   "best": top[0][1].describe(), "iou_per_view": full, "iou_mean": float(np.mean(full)),
-                   "top5": [{"iou": s, "reading": c.describe()} for s, c, _ in top[:5]]}, f, indent=1)
-    print(f"Picture: {picture}")
+    sheet.save(path)
+    return ious
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--tar", required=True, help="Orb's .tar file")
+    p.add_argument("--trees", required=True, help="Trees.json taken out of the .tar")
+    p.add_argument("--tree", type=int, nargs="+", default=[0, 1, 2], help="numbers of the trees to check (tree_<n>)")
+    p.add_argument("--out", default=os.path.expanduser("~/projection_check"))
+    args = p.parse_args(argv)
+    os.makedirs(args.out, exist_ok=True)
+
+    with open(args.trees) as f:
+        elements = json.load(f)["Elements"]
+    trees = [Tree(n, elements[n]) for n in args.tree]
+    index = tar_index(args.tar, os.path.join(args.out, os.path.basename(args.tar) + ".index.json"))
+    for t in trees:
+        files = read_files(args.tar, index, [v["Image"] for v in t.views] + [v["TrunkMask"] for v in t.views])
+        t.photos = [Image.open(io.BytesIO(files[v["Image"]])) for v in t.views]
+        t.masks = [load_mask(files[v["TrunkMask"]], v) for v in t.views]
+        print(f"tree_{t.number}: {t.record['Species']}, DBH {100 * t.record['DBH']:.1f} cm, {len(t.centres)} circles, "
+              f"photos {t.photos[0].size[0]} x {t.photos[0].size[1]}, mask covers "
+              + ", ".join(f"{100 * m.mean():.0f}%" for m in t.masks), flush=True)
+
+    results, tried, drawn = search(trees)
+    print(f"\nTried {tried} ways of reading the camera; {drawn} different pictures were drawn, "
+          f"the best {len(results)} again at full size.")
+    print("Best pictures (IoU = overlap of drawn trunk and Orb's mask, 1.00 = perfect, mean over all trees):")
+    for i, r in enumerate(results[:6], 1):
+        trees_txt = ", ".join(f"{x:.3f}" for x in r["per_tree"])
+        print(f"  {i}. IoU {r['iou']:.3f} (trees: {trees_txt}) [{kind(r)}]: {r['conv'].describe()}")
+    clear, runner, kinds = verdict(results)
+    print("\nBest of each kind of camera:")
+    for name, r in kinds.items():
+        print(f"  {name:<28} IoU {r['iou']:.3f}")
+    best = results[0]
+    if clear:
+        gap = f", {best['iou'] - runner['iou']:.3f} ahead of the next picture" if runner else ""
+        print(f"\nVERDICT: clear winner{gap}.")
+    else:
+        print(f"\nVERDICT: undetermined. The next different picture is only {best['iou'] - runner['iou']:.3f} behind;"
+              " check more trees (--tree 0 1 2 3 4 5).")
+
+    summary = {"trees": args.tree, "clear": clear, "best": best["conv"].describe(), "best_iou": best["iou"],
+               "best_upright": best["upright"], "best_right_handed": best["right_handed"],
+               "kinds": {k: r["iou"] for k, r in kinds.items()},
+               "top": [{"iou": r["iou"], "per_tree": r["per_tree"], "upright": r["upright"],
+                        "right_handed": r["right_handed"], "reading": r["conv"].describe()} for r in results[:6]]}
+    for t in trees:
+        path = os.path.join(args.out, f"tree_{t.number}_projection.png")
+        ious = save_picture(t, best["conv"], path)
+        summary[f"tree_{t.number}_iou_full_size"] = ious
+        print(f"Picture: {path} (full-size IoU per view {', '.join(f'{x:.2f}' for x in ious)})")
+    with open(os.path.join(args.out, "projection_check.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    return summary
 
 
 if __name__ == "__main__":
