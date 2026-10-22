@@ -275,8 +275,11 @@ def tar_index(tar_path, cache):
     return files
 
 
-def read_files(tar_path, index, names):
-    """Reads files from the .tar by their name inside the dataset folder, for example images/tree_0_view_0.png."""
+def read_files(tar_path, index, names, missing_ok=False):
+    """Reads files from the .tar by their name inside the dataset folder, for example images/tree_0_view_0.png.
+
+    missing_ok=True leaves missing files out instead of stopping.
+    """
     prefixes = {k[:-len("Trees.json")] for k in index if k.endswith("Trees.json")} or {""}
     out = {}
     with open(tar_path, "rb", buffering=0) as f:
@@ -285,6 +288,8 @@ def read_files(tar_path, index, names):
             if key is None:
                 key = next((k for k in index if k == name or k.endswith("/" + name)), None)
             if key is None:
+                if missing_ok:
+                    continue
                 sys.exit(f"not found in the .tar: {name}")
             start, size = index[key]
             f.seek(start)
@@ -292,12 +297,17 @@ def read_files(tar_path, index, names):
     return out
 
 
-def load_mask(data, view):
-    """Orb's trunk mask as True/False. Works for 0/255, 0/1 and coloured masks."""
+def load_mask(data, view, strict=True):
+    """Orb's trunk mask as True/False. Works for 0/255, 0/1 and coloured masks.
+
+    An empty mask stops the script, or gives None with strict=False.
+    """
     arr = np.array(Image.open(io.BytesIO(data)))
     if arr.ndim == 3:
         arr = arr[..., :3].max(axis=2)
     if arr.max() == 0:
+        if not strict:
+            return None
         sys.exit(f"empty mask: {view['TrunkMask']}")
     mask = arr > arr.max() / 2
     if mask.shape != (round(2 * view["cy"]), round(2 * view["cx"])):
