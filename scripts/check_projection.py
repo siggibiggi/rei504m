@@ -177,9 +177,14 @@ def centre_score(trees, conv, min_points=5):
     return float(np.mean(hits))
 
 
-def upright(conv, trees):
-    """True if 'image down' points down in the world (y is up in Orb's files) in every view."""
-    return all((conv.rotation(v) @ conv.d)[1] < 0 for t in trees for v in t.views)
+def orientation(conv, trees):
+    """Where the top of the photos points in the world (y is up in Orb's files), over all views.
+
+    'right way up', 'upside down', or 'sideways' (the camera is turned about 90 degrees, like a phone
+    held upright that stores landscape frames).
+    """
+    up = float(np.mean([-(conv.rotation(v) @ conv.d)[1] for t in trees for v in t.views]))  # height of 'image up'
+    return "right way up" if up > 0.7 else "upside down" if up < -0.7 else "sideways"
 
 
 def picture_key(conv, trees):
@@ -202,7 +207,7 @@ def score(conv, trees, masks, scale):
 
 
 def kind(r):
-    return ("right way up" if r["upright"] else "upside down") + ", " + ("normal" if r["right_handed"] else "mirrored")
+    return r["orientation"] + ", " + ("normal" if r["right_handed"] else "mirrored")
 
 
 def search(trees, scale=0.5, final=8):
@@ -224,7 +229,7 @@ def search(trees, scale=0.5, final=8):
     for members in groups.values():
         conv = min(members, key=lambda c: c.complexity())  # the plainest name for this picture
         first.append({"iou": score(conv, trees, small, scale)[0], "conv": conv, "readings": len(members),
-                      "upright": upright(conv, trees), "right_handed": conv.right_handed()})
+                      "orientation": orientation(conv, trees), "right_handed": conv.right_handed()})
     first.sort(key=lambda r: -r["iou"])
     again, seen = first[:final], set()
     for r in first:
@@ -240,7 +245,7 @@ def search(trees, scale=0.5, final=8):
 
 
 def verdict(results):
-    """Is the winner clear? And which kinds of camera (right way up or not, normal or mirrored) fit best?"""
+    """Is the winner clear? And which kinds of camera (which way up, normal or mirrored) fit best?"""
     best = results[0]
     runner = results[1] if len(results) > 1 else None
     kinds = {}
@@ -379,9 +384,9 @@ def main(argv=None):
               " check more trees (--tree 0 1 2 3 4 5).")
 
     summary = {"trees": args.tree, "clear": clear, "best": best["conv"].describe(), "best_iou": best["iou"],
-               "best_upright": best["upright"], "best_right_handed": best["right_handed"],
+               "best_orientation": best["orientation"], "best_right_handed": best["right_handed"],
                "kinds": {k: r["iou"] for k, r in kinds.items()},
-               "top": [{"iou": r["iou"], "per_tree": r["per_tree"], "upright": r["upright"],
+               "top": [{"iou": r["iou"], "per_tree": r["per_tree"], "orientation": r["orientation"],
                         "right_handed": r["right_handed"], "reading": r["conv"].describe()} for r in results[:6]]}
     for t in trees:
         path = os.path.join(args.out, f"tree_{t.number}_projection.png")
