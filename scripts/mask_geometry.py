@@ -243,7 +243,8 @@ def stats(errors):
             "bias_cm": float(e.mean())}
 
 
-FIELDS = ["tree_id", "species", "true_dbh_cm", "multi_stem", "views_with_mask", "mask_dbh_cm", "error_cm",
+FIELDS = ["tree_id", "species", "true_dbh_cm", "multi_stem", "views_with_mask", "views_without_mask",
+          "mask_dbh_cm", "error_cm",
           "views_used", "views_dropped", "fit_residual_cm", "oracle_dbh_cm", "oracle_error_cm", "width_ratio",
           "shift_cm", "top_of_photo_points", "problem"]
 
@@ -257,6 +258,7 @@ def measure_tree(n, record, tar, index):
     true_cm = 100 * record["DBH"]
     row = {"tree_id": f"tree_{n}", "species": record["Species"], "true_dbh_cm": round(true_cm, 2),
            "multi_stem": is_multi_stem(tree), "views_with_mask": sum(m is not None for m in tree.masks),
+           "views_without_mask": sum(m is None for m in tree.masks),
            "top_of_photo_points": top_of_photo(tree, ORB_CAMERA, height), "problem": ""}
     fit = dbh_from_masks(tree, ORB_CAMERA, height)
     if fit:
@@ -288,6 +290,8 @@ def summarise(rows, ratios, shifts):
     return {
         "trees": len(rows), "single_stem_measured": len(single), "multi_stem_measured": len(multi),
         "problems": sum(1 for r in rows if r.get("problem")),
+        "photos_without_mask": sum(r.get("views_without_mask", 0) for r in rows),
+        "trees_with_empty_or_missing_masks": [r["tree_id"] for r in rows if r.get("views_without_mask")],
         "top_of_photo_points": {k: sum(1 for r in rows if r.get("top_of_photo_points") == k)
                                 for k in sorted({r.get("top_of_photo_points") for r in rows} - {None, ""})},
         "width_ratio": {"median": float(np.median(ratios)), "p10": float(np.percentile(ratios, 10)),
@@ -305,6 +309,10 @@ def summarise(rows, ratios, shifts):
 def report(s, out):
     print(f"\n{s['trees']} trees: {s['single_stem_measured']} one-stem trees measured from their masks, "
           f"{s['multi_stem_measured']} two-stem trees kept apart, {s['problems']} with a problem (see the CSV).")
+    bad = s["trees_with_empty_or_missing_masks"]
+    if bad:
+        print(f"Photos with an empty or missing mask: {s['photos_without_mask']}, in {len(bad)} trees: "
+              + ", ".join(bad[:15]) + (" ..." if len(bad) > 15 else ""))
     print("Top of the photos points to: " + ", ".join(f"{k} ({v} trees)" for k, v in s["top_of_photo_points"].items()))
     if s["width_ratio"]:
         w = s["width_ratio"]

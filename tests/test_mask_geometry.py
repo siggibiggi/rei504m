@@ -111,9 +111,11 @@ def test_whole_script_goes_on_past_bad_masks(tmp_path):
     summary = mg.main(["--tar", str(tar_path), "--trees", str(trees), "--out", str(out),
                        "--index", str(tmp_path / "index.json")])
     assert summary["trees"] == 3 and summary["single_stem_measured"] == 2 and summary["problems"] == 1
+    assert summary["photos_without_mask"] == 8  # tree_1: 1 empty, tree_2: 7 missing
+    assert summary["trees_with_empty_or_missing_masks"] == ["tree_1", "tree_2"]
     assert summary["top_of_photo_points"] == {"left": 3}
     assert summary["dbh_from_masks"]["mae_cm"] < 0.5
     assert 0.98 < summary["width_ratio"]["median"] < 1.02
     rows = (out / "mask_geometry.csv").read_text().splitlines()
     assert len(rows) == 4 and "no DBH" in rows[3]
-    assert ",6," in rows[2]  # tree_1: 6 photos with a mask
+    assert ",6,1," in rows[2]  # tree_1: 6 photos with a mask, 1 without
