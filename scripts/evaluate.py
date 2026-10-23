@@ -115,7 +115,11 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--allow-cpu", action="store_true",
                    help="only for small local tests; on JSC this script runs on a GPU node through sbatch")
+    p.add_argument("--out", default=None, help="folder for the results (default: the run folder); use another one "
+                   "when the run is measured on other data, so its first results are kept")
     args = p.parse_args(argv)
+    out = args.out or args.run
+    os.makedirs(out, exist_ok=True)
 
     if not torch.cuda.is_available() and not args.allow_cpu:
         sys.exit("No GPU found. Submit scripts/deep_evaluate.sbatch instead of running this on a login node.")
@@ -148,26 +152,27 @@ def main(argv=None):
         result = {"run": args.run, "split": split, "model": name, "guess_dbh_cm": guess_cm,
                   "size_edges_cm": list(SIZE_EDGES_CM), **breakdown(rows, guess_cm)}
 
-        with open(os.path.join(args.run, f"predictions_{split}.csv"), "w", newline="") as f:
+        with open(os.path.join(out, f"predictions_{split}.csv"), "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
-        with open(os.path.join(args.run, f"breakdown_{split}.json"), "w") as f:
+        with open(os.path.join(out, f"breakdown_{split}.json"), "w") as f:
             json.dump(result, f, indent=1)
 
         a = result["all"]
         print(f"\n{split.upper()} ({a['trees']} trees): DBH MAE {a['dbh_mae_cm']:.2f} cm, RMSE {a['dbh_rmse_cm']:.2f} cm, "
               f"within 3 cm {a['dbh_within_3cm_pct']:.0f}%, bias {a['bias_cm']:+.2f} cm", flush=True)
-        if split in summary:  # the same model on the same trees must give the number training reported
+        trained_on = os.path.basename(summary.get("npz", args.npz))
+        if split in summary and trained_on != os.path.basename(args.npz):
+            print(f"  other data than in training ({trained_on}), so no comparison with the training result")
+        elif split in summary:  # the same model on the same trees must give the number training reported
             reported = summary[split]
             same = abs(reported["dbh_mae_cm"] - a["dbh_mae_cm"]) < 0.01 and reported["trees"] == a["trees"]
             print(f"  training reported {reported['dbh_mae_cm']:.2f} cm on {reported['trees']} trees: "
                   f"{'same' if same else 'DIFFERENT, check the data files'}")
-            if os.path.basename(summary.get("npz", args.npz)) != os.path.basename(args.npz):
-                print(f"  note: training used {summary['npz']}")
         print_table(f"{split.upper()} by species", result["by_species"])
         print_table(f"{split.upper()} by tree size (true DBH)", result["by_size"])
-    print(f"\nResults in {args.run}", flush=True)
+    print(f"\nResults in {out}", flush=True)
 
 
 if __name__ == "__main__":

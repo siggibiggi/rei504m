@@ -190,3 +190,31 @@ def test_old_dataset_comparison_runs(tmp_path):
     assert summary["old_trees"] == 2 and sum(summary["methods"].values()) == 2
     assert (run / "predictions_old_test.csv").exists() and (run / "summary_old_test.json").exists()
     assert sorted(os.listdir(tmp_path / "pics")) == ["old_test_tree_2.png", "old_test_tree_3.png"]
+
+
+def test_old_model_can_be_measured_on_the_new_data(tmp_path):
+    """The Sprint 2 model's format is made from a pack, and evaluate.py measures it on the same test trees."""
+    import evaluate
+    import old_model_on_orb
+    import train
+    numbers = numbers_with_every_split(3, 1, 2)
+    path, _ = make_orb_tar(tmp_path, numbers)
+    pack = tmp_path / "orb_test_64"
+    pack_orb.main(["--tar", str(path), "--out", str(pack), "--size", "64", "36", "--workers", "0"])
+    npz, split = old_model_on_orb.main(["--pack", str(pack), "--out", str(tmp_path / "processed"),
+                                        "--photos", str(tmp_path / "photos")])
+    d = np.load(npz)
+    assert d["circles"].shape == (len(numbers), 64, 7) and d["poses"].shape == (len(numbers), 7, 7)
+    test_names = json.loads(open(split).read())["test"]
+    assert len(test_names) == 2 and len(os.listdir(tmp_path / "photos" / "images")) == 14
+
+    run = tmp_path / "run_910922"
+    run.mkdir()
+    torch.save(train.TinyCircleModel().state_dict(), run / "best.pt")
+    (run / "summary.json").write_text(json.dumps({"model": "tiny", "npz": "orb5k_v2.npz",
+                                                  "test": {"dbh_mae_cm": 3.69, "trees": 531}}))
+    out = run / "on_orb_test"
+    evaluate.main(["--run", str(run), "--data-root", str(tmp_path / "photos"), "--npz", npz, "--split", split,
+                   "--splits", "test", "--out", str(out), "--allow-cpu"])
+    assert sorted(os.listdir(out)) == ["breakdown_test.json", "predictions_test.csv"]
+    assert not (run / "predictions_test.csv").exists()  # the run's own first results are not touched
