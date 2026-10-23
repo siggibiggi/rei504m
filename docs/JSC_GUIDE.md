@@ -323,6 +323,24 @@ and download in Jupyter's file browser.
 for s in 1 2; do SEED=$s sbatch scripts/deep_train_seg.sbatch; done
 ```
 
+### Step F: measure a trained run again, and compare on the old dataset
+
+`--eval-only` measures a trained run again without training (the first results are kept as `*_first.*`):
+
+```bash
+sbatch scripts/deep_train_seg.sbatch --eval-only $GROUP_DIR/runs/seg_<job>_seed<seed>
+```
+
+The fair comparison with the Sprint 2 model (3.69 cm on the old dataset's 531 test trees): the trained mask
+model draws the masks of those same trees, and the geometry measures them.
+
+```bash
+RUN=seg_<job>_seed<seed> sbatch scripts/deep_eval_old.sbatch
+```
+
+The log first checks which camera reading fits the masks the model drew, then prints `OLD DATASET TEST`
+next to `SPRINT 2 MODEL ON THE SAME TREES`.
+
 ### Checks you can run on a login node (no GPU, a few minutes)
 
 | Command | What it checks |

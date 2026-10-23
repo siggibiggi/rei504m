@@ -212,7 +212,7 @@ python -m pip install torch torchvision numpy pillow pytest
 python -m pytest -q
 ```
 
-All 56 tests should pass. On a normal laptop this takes about one to two minutes. They use small
+All 57 tests should pass. On a normal laptop this takes about one to two minutes. They use small
 made-up data, so no Orb data is needed.
 
 ### On DEEP: the whole pipeline on Orb's full dataset
@@ -285,11 +285,12 @@ Good to know:
 | `src/data/orb.py` | Orb's new `.tar` datasets: reads single files without unpacking, tree names, the split that never changes |
 | `scripts/pack_orb.py` | Packs a `.tar` dataset into two big files for fast training |
 | `src/seg_model.py` | The trunk mask model (ResNet18 with a U-Net decoder) |
-| `scripts/train_seg.py` | Trains the trunk mask model and measures the DBH its masks give on the test trees |
+| `scripts/train_seg.py` | Trains the trunk mask model and measures the DBH its masks give on the test trees (`--eval-only` measures a trained run again) |
+| `scripts/eval_old_dataset.py` | The trained mask model on the old dataset's 531 test trees, to compare with the Sprint 2 model on the same trees |
 | `scripts/check_projection.py` | Checks that Orb's camera numbers line up with the photos and masks |
 | `scripts/mask_geometry.py` | The geometry: DBH from 7 masks and the cameras; also measures Orb's masks |
 | `scripts/model_size_speed.py` | Model size and speed on a CPU, for the phone question |
-| `tests/` | 56 automatic tests |
+| `tests/` | 57 automatic tests |
 | `DATA_CONTRACT.md` | The agreed format of the data passed from one step of the pipeline to the next |
 | `docs/JSC_GUIDE.md` | Step-by-step guide to running the whole pipeline on JSC |
 | `docs/images/` | Pictures used in this README |

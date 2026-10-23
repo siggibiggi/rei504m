@@ -151,3 +151,31 @@ def test_pack_then_train_then_measure(tmp_path):
                             "--copy-to", ""])  # measure the trained run again, without training
     assert again["best_epoch"] == summary["best_epoch"] and again["test_one_stem"]["trees"] == 2
     assert (run / "summary_first.json").exists() and (run / "predictions_test_first.csv").exists()
+
+
+def test_old_dataset_comparison_runs(tmp_path):
+    """The old dataset has photos but no masks: the trained model draws them, the geometry measures."""
+    import eval_old_dataset
+    made = [fake_tree(n, CAM, sideways=True, circles=120, size=SIZE, start=0.4 * n, step=np.radians(5),
+                      lean=(0.02 + 0.004 * n, 0.01)) for n in range(4)]
+    root = tmp_path / "old"
+    (root / "images").mkdir(parents=True)
+    rng = np.random.default_rng(1)
+    records = []
+    for rec, masks in made:
+        for v, mask in zip(rec["Views"], masks):
+            photo_with_trunk(mask, rng).save(root / v["Image"])
+        rec = dict(rec, Views=[{k: x for k, x in v.items() if k not in ("TrunkMask", "fx", "fy", "cx", "cy")}
+                               for v in rec["Views"]])  # like the old files: no masks (lens filled in by default)
+        records.append(rec)
+    (root / "Trees.json").write_text(json.dumps({"Elements": records}))
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"train": ["tree_0", "tree_1"], "val": [], "test": ["tree_2", "tree_3"]}))
+    run = tmp_path / "run"
+    run.mkdir()
+    torch.save(TrunkSegNet(pretrained=False).state_dict(), run / "best.pt")
+    (run / "summary.json").write_text(json.dumps({"failure_dbh_cm": 1.0}))
+    summary = eval_old_dataset.main(["--run", str(run), "--data-root", str(root), "--split", str(split),
+                                     "--size", "128", "72", "--check-trees", "2", "--workers", "0", "--allow-cpu"])
+    assert summary["old_test_trees"] == 2 and sum(summary["methods"].values()) == 2
+    assert (run / "predictions_old_test.csv").exists() and (run / "summary_old_test.json").exists()
