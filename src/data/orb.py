@@ -52,7 +52,14 @@ class TarIndex:
             self._handle, self._pid = open(self.tar_path, "rb", buffering=0), os.getpid()
         start, size = self.files[self.folder + name]
         self._handle.seek(start)
-        return self._handle.read(size)
+        parts, got = [], 0
+        while got < size:  # an unbuffered read may return less than asked
+            part = self._handle.read(size - got)
+            if not part:
+                raise IOError(f"{name}: the .tar ended after {got} of {size} bytes")
+            parts.append(part)
+            got += len(part)
+        return b"".join(parts)
 
     def trees_json(self):
         return json.loads(self.read("Trees.json"))["Elements"]
@@ -79,6 +86,17 @@ def parse_xyz(text):
 def is_multi_stem(record, max_jump=MULTI_STEM_JUMP):
     c = np.array([parse_xyz(x["Centre"]) for x in record["Circles"]])
     return bool(len(c) > 1 and np.linalg.norm(np.diff(c[:, [0, 2]], axis=0), axis=1).max() > max_jump)
+
+
+def fingerprint(record):
+    """The tree's shape (circles relative to the first one, to the millimetre) and species, as a short text.
+
+    Two trees with the same fingerprint are the same tree under two numbers, and must be in the same group.
+    """
+    c = np.array([parse_xyz(x["Centre"]) + [x["Radius"]] for x in record["Circles"]])
+    c[:, :3] -= c[0, :3]
+    shape = np.round(1000 * c).astype(np.int64).tobytes().hex()
+    return hashlib.sha1((record["Species"] + shape).encode()).hexdigest()[:16]
 
 
 def split_of(name, val=0.1, test=0.1, salt="rei504m-orb"):

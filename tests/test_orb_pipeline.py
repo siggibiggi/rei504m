@@ -29,10 +29,14 @@ def photo_with_trunk(mask, rng):
     return Image.fromarray(img)
 
 
-def make_orb_tar(tmp_path, numbers, folder="Saved/dataset_test/"):
-    """A .tar in Orb's layout (Trees.json and images/ inside one folder, files in shuffled order)."""
+def make_orb_tar(tmp_path, numbers, folder="Saved/dataset_test/", same_shape=False):
+    """A .tar in Orb's layout (Trees.json and images/ inside one folder, files in shuffled order).
+
+    Every tree leans a little differently, so each has its own shape; same_shape=True makes them copies.
+    """
     rng = np.random.default_rng(0)
-    made = [fake_tree(n, CAM, sideways=True, circles=120, size=SIZE, start=0.4 * i, step=np.radians(5))
+    made = [fake_tree(n, CAM, sideways=True, circles=120, size=SIZE, start=0.4 * i, step=np.radians(5),
+                      lean=(0.03, 0.01) if same_shape else (0.02 + 0.004 * i, 0.01))
             for i, n in enumerate(numbers)]
     files = {"Trees.json": json.dumps({"Elements": [rec for rec, _ in made]}).encode()}
     for rec, masks in made:
@@ -107,6 +111,16 @@ def test_mask_model_keeps_the_photo_size():
     assert out.shape == (2, 1, 72, 128)
 
 
+def test_duplicate_trees_share_a_group(tmp_path):
+    a = next(n for n in range(500) if split_of(f"tree_{n}") == "train")
+    b = next(n for n in range(a + 1, 500) if split_of(f"tree_{n}") == "test")
+    path, _ = make_orb_tar(tmp_path, [b, a], same_shape=True)  # one tree under two numbers
+    meta = pack_orb.main(["--tar", str(path), "--out", str(tmp_path / "pack"), "--size", "64", "36", "--workers", "0"])
+    by_name = {t["name"]: t for t in meta["trees"]}
+    assert by_name[f"tree_{b}"]["split"] == by_name[f"tree_{a}"]["split"] == "train"  # the lower number decides
+    assert by_name[f"tree_{b}"]["duplicate_of"] == f"tree_{a}" and by_name[f"tree_{a}"]["duplicate_of"] == ""
+
+
 def test_pack_then_train_then_measure(tmp_path):
     numbers = numbers_with_every_split()
     path, made = make_orb_tar(tmp_path, numbers)
@@ -125,6 +139,7 @@ def test_pack_then_train_then_measure(tmp_path):
     assert summary["test_one_stem"]["trees"] == 2
     assert sum(summary["test_methods"].values()) == 2  # no test tree is left out
     assert summary["test_orb_masks"]["trees"] == 2 and summary["test_orb_masks"]["mae_cm"] < 2.0
+    assert sum(summary["test_orb_masks_methods"].values()) == 2  # counted the same way as the model
     run = tmp_path / "runs" / os.listdir(tmp_path / "runs")[0]
     for name in ("best.pt", "summary.json", "history.json", "predictions_test.csv", "breakdown_test.json"):
         assert (run / name).exists()

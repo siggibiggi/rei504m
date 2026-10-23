@@ -3,7 +3,7 @@
 A ResNet18 (pretrained on ImageNet) reads the photo at 5 sizes; a small U-Net decoder joins them back
 up to the photo's size and gives, for every pixel, a score for 'trunk' (a logit; sigmoid = probability).
 The DBH then comes from the masks of the 7 photos by geometry (scripts/mask_geometry.py).
-About 14 million numbers (56 MB, or 28 MB in half precision), small enough for a phone.
+About 14.4 million numbers (58 MB, or 29 MB in half precision), small enough for a phone.
 """
 import torch
 import torch.nn as nn

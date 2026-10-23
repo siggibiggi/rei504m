@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import numpy as np
 from PIL import Image
-from data.orb import TarIndex, is_multi_stem, split_of, stable_split, tree_name
+from data.orb import TarIndex, fingerprint, is_multi_stem, split_of, tree_name
 
 _index = None  # one per worker process
 
@@ -85,11 +85,17 @@ def main(argv=None):
     images = np.lib.format.open_memmap(os.path.join(args.out, "images.npy"), "w+", np.uint8, (rows, h, w, 3))
     masks = np.lib.format.open_memmap(os.path.join(args.out, "masks.npy"), "w+", np.uint8, (rows, h, w))
 
+    # the same tree under two numbers goes to the group of its lowest number, so it is never in train and test
+    prints = [fingerprint(r) for r in records]
+    first = {}
+    for n in sorted(range(len(records)), key=lambda i: int(tree_name(records[i]).split("_")[-1])):
+        first.setdefault(prints[n], tree_name(records[n]))
     trees = []
     for n, r in enumerate(records):
-        name = tree_name(r)
+        name, owner = tree_name(r), first[prints[n]]
         trees.append({"n": n, "name": name, "species": r["Species"], "dbh_cm": 100 * r["DBH"],
-                      "multi_stem": is_multi_stem(r), "split": split_of(name), "row": 7 * n})
+                      "multi_stem": is_multi_stem(r), "split": split_of(owner),
+                      "duplicate_of": owner if owner != name else "", "row": 7 * n})
     jobs = [(n, r["Views"], (w, h)) for n, r in enumerate(records)]
     if args.workers > 0:
         pool = Pool(args.workers, initializer=_start, initargs=(args.tar, cache))
@@ -116,13 +122,14 @@ def main(argv=None):
             "trees": trees}
     with open(os.path.join(args.out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1)
-    split = stable_split([t["name"] for t in trees])
+    split = {g: [t["name"] for t in trees if t["split"] == g] for g in ("train", "val", "test")}
     with open(os.path.join(args.out, "split.json"), "w") as f:
         json.dump(split, f)
     counts = {k: len(v) for k, v in split.items()}
     print(f"packed {len(trees)} trees ({rows} photos at {w} x {h}) in {time.time() - start:.0f} s: "
           f"{counts}, {sum(t['multi_stem'] for t in trees)} with two stems, "
-          f"{sum(t['empty_masks'] > 0 for t in trees)} with empty masks. Files in {args.out}", flush=True)
+          f"{sum(t['empty_masks'] > 0 for t in trees)} with empty masks, "
+          f"{sum(bool(t['duplicate_of']) for t in trees)} duplicates of another tree. Files in {args.out}", flush=True)
     return meta
 
 

@@ -13,6 +13,7 @@ Example on DEEP, always through sbatch (scripts/deep_train_seg.sbatch):
 import argparse
 import csv
 import json
+import math
 import os
 import random
 import shutil
@@ -95,8 +96,9 @@ class Measurer:
         x = (x.permute(0, 3, 1, 2).float() / 255 - MEAN.to(self.device)) / STD.to(self.device)
         with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.device.type == "cuda"):
             logits = model(x).float()
-        small = (logits[:, 0] > 0).cpu().numpy()
-        full = F.interpolate(logits, size=self.full, mode="bilinear", align_corners=False)[:, 0] > 0
+        prob = torch.sigmoid(logits)  # scale probabilities, not logits: the 50 percent edge does not move
+        small = (prob[:, 0] > 0.5).cpu().numpy()
+        full = F.interpolate(prob, size=self.full, mode="bilinear", align_corners=False)[:, 0] > 0.5
         return small, list(full.cpu().numpy())
 
     def tree(self, model, t):
@@ -107,9 +109,7 @@ class Measurer:
         tree = Tree(t["n"], record)
         tree.masks = [m if m.any() else None for m in masks]
         height = record["GroundLevel"] + 1.3  # breast height
-        dbh, how = measure_dbh(tree, ORB_CAMERA, height)
-        if dbh is None:
-            dbh, how = self.guess_cm, "guess"
+        dbh, how = self.dbh(tree, height)
         row = {"tree_id": t["name"], "species": t["species"], "split": t["split"], "multi_stem": t["multi_stem"],
                "true_dbh_cm": round(t["dbh_cm"], 3), "pred_dbh_cm": round(dbh, 3),
                "error_cm": round(dbh - t["dbh_cm"], 3), "method": how,
@@ -117,10 +117,19 @@ class Measurer:
         if self.tar_index is not None:  # the same geometry on Orb's own masks: the best the masks can give
             tree.masks = [load_mask(self.tar_index.read(v["TrunkMask"]), v, strict=False)
                           if self.tar_index.has(v["TrunkMask"]) else None for v in tree.views]
-            ref, _ = measure_dbh(tree, ORB_CAMERA, height)
-            if ref is not None:
-                row.update(orb_mask_dbh_cm=round(ref, 3), orb_mask_error_cm=round(ref - t["dbh_cm"], 3))
+            ref, ref_how = self.dbh(tree, height)  # counted the same way as the model, guesses included
+            row.update(orb_mask_dbh_cm=round(ref, 3), orb_mask_error_cm=round(ref - t["dbh_cm"], 3),
+                       orb_mask_method=ref_how)
         return row
+
+    def dbh(self, tree, height):
+        """DBH in cm and how it was found; a tree whose geometry fails or breaks counts the average training DBH."""
+        try:
+            dbh, how = measure_dbh(tree, ORB_CAMERA, height)
+        except Exception as e:  # one strange tree must not stop the run
+            print(f"  geometry error on tree_{tree.number}: {e!r}", flush=True)
+            dbh, how = None, ""
+        return (dbh, how) if dbh is not None else (self.guess_cm, "guess")
 
     def trees(self, model, trees):
         model.eval()
@@ -155,6 +164,7 @@ def main(argv=None):
     if not torch.cuda.is_available() and not args.allow_cpu:
         sys.exit("No GPU found. Submit scripts/deep_train_seg.sbatch instead of running this on a login node.")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cudnn.benchmark = True  # the photo size never changes, so cuDNN may pick its fastest method
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -169,8 +179,11 @@ def main(argv=None):
     by_split = {s: [t for t in meta["trees"] if t["split"] == s] for s in ("train", "val", "test")}
     guess_cm = float(np.mean([t["dbh_cm"] for t in by_split["train"] if not t["multi_stem"]]))
     tar_index = None
-    if not args.no_orb_masks and os.path.exists(meta["tar"]):
-        tar_index = TarIndex(meta["tar"], os.path.join(args.pack, "tar_index.json"))
+    if not args.no_orb_masks:
+        if os.path.exists(meta["tar"]):
+            tar_index = TarIndex(meta["tar"], os.path.join(args.pack, "tar_index.json"))
+        else:
+            print(f"note: {meta['tar']} not found, so no comparison with Orb's own masks", flush=True)
     measure = Measurer(args.pack, meta, records, device, guess_cm)
     val_trees = [t for t in by_split["val"] if not t["multi_stem"]]
 
@@ -212,8 +225,10 @@ def main(argv=None):
         history.append({"epoch": epoch, "train_loss": total / max(len(loader), 1), "val_mask_iou": iou, **val})
         print(f"epoch {epoch:3d}  loss {history[-1]['train_loss']:.4f}  val mask IoU {iou:.3f}  "
               f"val DBH error {val.get('mae_cm', float('nan')):.2f} cm  ({time.time() - start:.0f} s so far)", flush=True)
-        if val.get("mae_cm", float("inf")) < best[0]:  # keep the epoch with the smallest DBH error on the val trees
-            best = (val["mae_cm"], epoch)
+        mae = val.get("mae_cm", float("nan"))
+        # keep the epoch with the smallest DBH error on the val trees (the first epoch is always saved)
+        if epoch == 1 or (math.isfinite(mae) and mae < best[0]):
+            best = (mae if math.isfinite(mae) else float("inf"), epoch)
             torch.save(model.state_dict(), os.path.join(run_dir, "best.pt"))
 
     model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
@@ -222,7 +237,7 @@ def main(argv=None):
     one = [r for r in test if not r["multi_stem"]]
     two = [r for r in test if r["multi_stem"]]
     fields = ["tree_id", "species", "split", "multi_stem", "true_dbh_cm", "pred_dbh_cm", "error_cm", "method",
-              "mask_iou", "orb_mask_dbh_cm", "orb_mask_error_cm"]
+              "mask_iou", "orb_mask_dbh_cm", "orb_mask_error_cm", "orb_mask_method"]
     with open(os.path.join(run_dir, "predictions_test.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
@@ -240,6 +255,7 @@ def main(argv=None):
         "test_methods": {m: sum(r["method"] == m for r in one) for m in ("fit", "fallback", "guess")},
         "test_mask_iou": float(np.mean(ious)) if ious else None,
         "test_orb_masks": stats([r["orb_mask_error_cm"] for r in one if "orb_mask_error_cm" in r]),
+        "test_orb_masks_methods": {m: sum(r.get("orb_mask_method") == m for r in one) for m in ("fit", "fallback", "guess")},
         "test_guess_average": {"guess_dbh_cm": guess_cm, **stats([guess_cm - r["true_dbh_cm"] for r in one])},
         "test_two_stem": stats([r["error_cm"] for r in two]),
     }
@@ -254,8 +270,9 @@ def main(argv=None):
               f"(median {t['median_abs_cm']:.2f}), RMSE {t['rmse_cm']:.2f} cm, within 3 cm {t['within_3cm_pct']:.0f}%, "
               f"bias {t['bias_cm']:+.2f} cm. Measured by: {summary['test_methods']}", flush=True)
         if o.get("trees"):
-            print(f"SAME GEOMETRY ON ORB'S MASKS (the best the masks can give): MAE {o['mae_cm']:.2f} cm, "
-                  f"within 3 cm {o['within_3cm_pct']:.0f}%", flush=True)
+            print(f"SAME GEOMETRY ON ORB'S MASKS (the best the masks can give, {o['trees']} trees): "
+                  f"MAE {o['mae_cm']:.2f} cm, within 3 cm {o['within_3cm_pct']:.0f}%. "
+                  f"Measured by: {summary['test_orb_masks_methods']}", flush=True)
         print(f"GUESS AVERAGE ({gs['guess_dbh_cm']:.1f} cm): MAE {gs['mae_cm']:.2f} cm, "
               f"within 3 cm {gs['within_3cm_pct']:.0f}%", flush=True)
         if ious:
