@@ -212,7 +212,7 @@ python -m pip install torch torchvision numpy pillow pytest
 python -m pytest -q
 ```
 
-All 58 tests should pass. On a normal laptop this takes about one to two minutes. They use small
+All 60 tests should pass. On a normal laptop this takes about one to two minutes. They use small
 made-up data, so no Orb data is needed.
 
 ### On DEEP: the whole pipeline on Orb's full dataset
@@ -290,7 +290,8 @@ Good to know:
 | `scripts/check_projection.py` | Checks that Orb's camera numbers line up with the photos and masks |
 | `scripts/mask_geometry.py` | The geometry: DBH from 7 masks and the cameras; also measures Orb's masks |
 | `scripts/model_size_speed.py` | Model size and speed on a CPU, for the phone question |
-| `tests/` | 58 automatic tests |
+| `scripts/depth_check.py` | Older datasets: is the rendered trunk as thick as its circle in Trees.json? (from Orb's depth images) |
+| `tests/` | 60 automatic tests |
 | `DATA_CONTRACT.md` | The agreed format of the data passed from one step of the pipeline to the next |
 | `docs/JSC_GUIDE.md` | Step-by-step guide to running the whole pipeline on JSC |
 | `docs/images/` | Pictures used in this README |
