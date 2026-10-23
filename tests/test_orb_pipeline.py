@@ -145,3 +145,9 @@ def test_pack_then_train_then_measure(tmp_path):
         assert (run / name).exists()
     copied = tmp_path / "copy" / run.name
     assert sorted(os.listdir(copied)) == ["breakdown_test.json", "history.json", "predictions_test.csv", "summary.json"]
+    assert isinstance(summary["flips"], bool) and "failure_dbh_cm" in summary  # chosen on train and val trees
+
+    again = train_seg.main(["--pack", str(pack), "--eval-only", str(run), "--workers", "0", "--allow-cpu",
+                            "--copy-to", ""])  # measure the trained run again, without training
+    assert again["best_epoch"] == summary["best_epoch"] and again["test_one_stem"]["trees"] == 2
+    assert (run / "summary_first.json").exists() and (run / "predictions_test_first.csv").exists()
