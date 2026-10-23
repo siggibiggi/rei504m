@@ -44,3 +44,19 @@ def test_circle_fit():
     a = np.linspace(0, np.pi, 50)
     cx, cz, r, rms = dc.fit_circle(np.column_stack([0.3 + 0.2 * np.cos(a), -0.1 + 0.2 * np.sin(a)]))
     assert abs(cx - 0.3) < 1e-9 and abs(cz + 0.1) < 1e-9 and abs(r - 0.2) < 1e-9 and rms < 1e-9
+
+
+def test_depth_mask_marks_the_visible_trunk():
+    import depth_masks as dm
+    size = (160, 90)
+    record, masks = fake_tree(0, ORB_CAMERA, size=size, circles=200)  # upright photo: breast height is the middle rows
+    t = Tree(0, record)
+    view = t.views[0]
+    centre_xz = t.centres[np.argmin(np.abs(t.centres[:, 1])), [0, 2]]
+    r = t.radii[np.argmin(np.abs(t.centres[:, 1]))]
+    depth = render_depth_cm(view, centre_xz, r, size)
+    mask = dm.depth_mask(depth, view, t.centres, t.radii)
+    straight = depth < 60000  # the rendered (upright) cylinder
+    rows = slice(size[1] // 2 - 5, size[1] // 2 + 5)  # around breast height, where the fake trunk is upright too
+    assert mask is not None
+    assert (mask[rows] & straight[rows]).sum() / (mask[rows] | straight[rows]).sum() > 0.9
