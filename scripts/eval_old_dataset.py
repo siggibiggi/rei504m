@@ -28,7 +28,7 @@ from torch.utils.data import DataLoader, Dataset
 import check_projection as cp
 from data.orb import is_multi_stem
 from evaluate import breakdown, print_table
-from mask_geometry import ORB_CAMERA, measure_dbh
+from mask_geometry import ORB_CAMERA, measure_dbh, measure_views
 from seg_model import TrunkSegNet
 from train_seg import MEAN, STD, stats
 
@@ -80,6 +80,8 @@ def main(argv=None):
     p.add_argument("--size", type=int, nargs=2, default=[640, 360], help="photo size the model was trained on")
     p.add_argument("--check-trees", type=int, default=5, help="test trees used to check the camera reading")
     p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--pictures", default=os.path.expanduser("~/old_check"),
+                   help="folder for pictures of the camera-check trees: photo, model's mask, true trunk ('' = none)")
     p.add_argument("--allow-cpu", action="store_true", help="only for small local tests")
     args = p.parse_args(argv)
 
@@ -126,6 +128,15 @@ def main(argv=None):
     print(f"camera check on {len(check)} trees: ORB_CAMERA IoU {orb_iou:.3f}; best reading IoU {best_iou:.3f} "
           f"({best_kind}) -> using {'ORB_CAMERA' if camera is ORB_CAMERA else camera.describe()}", flush=True)
 
+    if args.pictures:  # photo, the model's mask (green) and the trunk drawn from Trees.json (red)
+        os.makedirs(args.pictures, exist_ok=True)
+        for t in check:
+            t.photos = [Image.open(os.path.join(args.data_root, v.get("Image", f"images/tree_{t.number}_view_{k}.png")))
+                        for k, v in enumerate(t.record["Views"])]
+            path = os.path.join(args.pictures, f"old_tree_{t.number}.png")
+            ious = cp.save_picture(t, camera, path)
+            print(f"picture {path} (IoU per view {', '.join(f'{x:.2f}' for x in ious)})", flush=True)
+
     rows = []
     for n in numbers:
         t = cp.Tree(n, records[n])
@@ -139,9 +150,15 @@ def main(argv=None):
         if dbh is None:
             dbh, how = fail_cm, "guess"
         true_cm = 100 * records[n]["DBH"]
+        try:  # the model's mask width against the trunk drawn from Trees.json, at breast height
+            views = measure_views(t, camera, height)
+        except Exception:
+            views = []
+        ratio = float(np.median([v["width_ratio"] for v in views])) if views else None
         rows.append({"tree_id": f"tree_{n}", "species": records[n]["Species"], "multi_stem": is_multi_stem(records[n]),
                      "true_dbh_cm": round(true_cm, 3), "pred_dbh_cm": round(dbh, 3),
-                     "error_cm": round(dbh - true_cm, 3), "method": how})
+                     "error_cm": round(dbh - true_cm, 3), "method": how,
+                     "width_ratio": round(ratio, 3) if ratio is not None else ""})
 
     with open(os.path.join(args.run, "predictions_old_test.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -151,6 +168,8 @@ def main(argv=None):
     summary = {"run": args.run, "old_test_trees": len(rows), "camera": camera.describe(),
                "camera_check_iou": {"orb_camera": orb_iou, "best": best_iou, "best_kind": best_kind},
                "failure_dbh_cm": fail_cm, "test": stats([r["error_cm"] for r in rows]),
+               "width_ratio_median": float(np.median([r["width_ratio"] for r in rows if r["width_ratio"] != ""]))
+               if any(r["width_ratio"] != "" for r in rows) else None,
                "methods": {m: sum(r["method"] == m for r in rows) for m in ("fit", "fallback", "guess")},
                "guess_average": {"guess_dbh_cm": guess_cm, **stats([guess_cm - r["true_dbh_cm"] for r in rows])},
                "sprint2_model_same_trees_mae_cm": 3.69, "seconds": round(time.time() - start, 1)}
@@ -162,6 +181,9 @@ def main(argv=None):
           f"(median {s['median_abs_cm']:.2f}), RMSE {s['rmse_cm']:.2f} cm, within 3 cm {s['within_3cm_pct']:.0f}%, "
           f"bias {s['bias_cm']:+.2f} cm. Measured by: {summary['methods']}", flush=True)
     print("SPRINT 2 MODEL ON THE SAME TREES: MAE 3.69 cm, within 3 cm 50%", flush=True)
+    if summary["width_ratio_median"] is not None:
+        print(f"Model's mask width / trunk width from Trees.json at breast height: median "
+              f"{summary['width_ratio_median']:.3f} (on the new dataset, Orb's masks gave 1.003)", flush=True)
     print(f"GUESS AVERAGE ({g['guess_dbh_cm']:.1f} cm): MAE {g['mae_cm']:.2f} cm", flush=True)
     print_table("OLD TEST by species", parts["by_species"])
     print_table("OLD TEST by tree size (true DBH)", parts["by_size"])

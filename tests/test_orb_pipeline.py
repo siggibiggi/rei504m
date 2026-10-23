@@ -176,6 +176,8 @@ def test_old_dataset_comparison_runs(tmp_path):
     torch.save(TrunkSegNet(pretrained=False).state_dict(), run / "best.pt")
     (run / "summary.json").write_text(json.dumps({"failure_dbh_cm": 1.0}))
     summary = eval_old_dataset.main(["--run", str(run), "--data-root", str(root), "--split", str(split),
-                                     "--size", "128", "72", "--check-trees", "2", "--workers", "0", "--allow-cpu"])
+                                     "--size", "128", "72", "--check-trees", "2", "--workers", "0", "--allow-cpu",
+                                     "--pictures", str(tmp_path / "pics")])
     assert summary["old_test_trees"] == 2 and sum(summary["methods"].values()) == 2
     assert (run / "predictions_old_test.csv").exists() and (run / "summary_old_test.json").exists()
+    assert sorted(os.listdir(tmp_path / "pics")) == ["old_tree_2.png", "old_tree_3.png"]
