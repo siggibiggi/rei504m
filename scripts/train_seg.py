@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import numpy as np
 import torch
 import torch.nn.functional as F
+import torchvision.transforms.functional as TF
 from torch.utils.data import DataLoader, Dataset
 from check_projection import Tree, load_mask
 from data.orb import TarIndex
@@ -41,14 +42,33 @@ MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)  # ImageNet colour mean
 STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
 
 
-def augment(x, y):
-    """Photo changes that keep the trunk where it is, and flips of photo and mask together."""
-    c, b = 0.75 + 0.5 * torch.rand(1), 0.3 * torch.rand(1) - 0.15
+def blur(x, sigma):
+    k = 2 * int(3 * sigma) + 1
+    return TF.gaussian_blur(x, [k, k], [sigma, sigma])
+
+
+def augment(x, y, strong=False):
+    """Photo changes that keep the trunk where it is, and flips of photo and mask together.
+
+    strong=True makes the photos look less like one render style (the model must work on other photos too,
+    in the end on a phone): stronger light, colour and contrast changes, and often a blurred background
+    with a sharp trunk, like the depth of field in Orb's older renders and in portrait photos.
+    """
+    if strong:
+        c, b = 0.6 + 0.8 * torch.rand(1), 0.5 * torch.rand(1) - 0.25
+        gain, gamma, noise = 0.8 + 0.4 * torch.rand(3, 1, 1), 0.7 + 0.7 * torch.rand(1), 0.05 * torch.rand(1)
+    else:
+        c, b = 0.75 + 0.5 * torch.rand(1), 0.3 * torch.rand(1) - 0.15
+        gain, gamma, noise = 0.9 + 0.2 * torch.rand(3, 1, 1), torch.ones(1), torch.full((1,), 0.03)
+    if strong and torch.rand(1) < 0.5:  # background out of focus, trunk sharp (y is the share of trunk)
+        x = y * x + (1 - y) * blur(x, float(1 + 4 * torch.rand(1)))
     mean = x.mean()
-    x = ((x - mean) * c + mean + b) * (0.9 + 0.2 * torch.rand(3, 1, 1))  # contrast, brightness, colour
-    if torch.rand(1) < 0.3:  # slightly out of focus
-        x = F.avg_pool2d(x[None], 3, stride=1, padding=1, count_include_pad=False)[0]
-    x = (x + 0.03 * torch.randn_like(x)).clamp(0, 1)  # sensor noise
+    x = ((x - mean) * c + mean + b) * gain  # contrast, brightness, colour
+    x = x.clamp(0, 1) ** gamma
+    if torch.rand(1) < 0.3:  # the whole photo slightly out of focus
+        x = blur(x, float(0.5 + torch.rand(1))) if strong else \
+            F.avg_pool2d(x[None], 3, stride=1, padding=1, count_include_pad=False)[0]
+    x = (x + noise * torch.randn_like(x)).clamp(0, 1)  # sensor noise
     if torch.rand(1) < 0.5:
         x, y = x.flip(-1), y.flip(-1)
     if torch.rand(1) < 0.5:
@@ -59,8 +79,8 @@ def augment(x, y):
 class PackedViews(Dataset):
     """One item per photo of the given trees (trees with empty masks are left out of training)."""
 
-    def __init__(self, pack, trees, augment=False):
-        self.pack, self.augment = pack, augment
+    def __init__(self, pack, trees, augment=False, strong=False):
+        self.pack, self.augment, self.strong = pack, augment, strong
         self.rows = [t["row"] + k for t in trees if t["empty_masks"] == 0 for k in range(7)]
         self.images = self.masks = None  # opened in each worker, so the memory maps are not copied
 
@@ -75,7 +95,7 @@ class PackedViews(Dataset):
         x = torch.from_numpy(np.array(self.images[r])).permute(2, 0, 1).float() / 255  # np.array: a writable copy
         y = torch.from_numpy(np.array(self.masks[r])).float()[None] / 255
         if self.augment:
-            x, y = augment(x, y)
+            x, y = augment(x, y, self.strong)
         return (x - MEAN) / STD, y
 
 
@@ -168,6 +188,8 @@ def main(argv=None):
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=8, help="CPU cores that load photos in parallel")
+    p.add_argument("--aug", choices=["basic", "strong"], default="basic",
+                   help="photo changes in training: basic, or strong (other light, blurred background)")
     p.add_argument("--no-pretrained", action="store_true", help="start from random weights (tests only)")
     p.add_argument("--no-orb-masks", action="store_true", help="skip the comparison with Orb's own masks")
     p.add_argument("--copy-to", default="~/rei504m_results", help="small results are copied here ('' = no copy)")
@@ -220,7 +242,7 @@ def main(argv=None):
 
     g = torch.Generator()
     g.manual_seed(args.seed)
-    train_data = PackedViews(args.pack, by_split["train"], augment=True)
+    train_data = PackedViews(args.pack, by_split["train"], augment=True, strong=args.aug == "strong")
     loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True, generator=g, drop_last=True,
                         num_workers=args.workers, persistent_workers=args.workers > 0,
                         pin_memory=device.type == "cuda")
@@ -234,7 +256,7 @@ def main(argv=None):
         scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
     print(f"device {device}, {sum(x.numel() for x in model.parameters()) / 1e6:.1f} million numbers, "
           f"{len(train_data)} training photos, val {len(val_trees)} trees, test {len(by_split['test'])} trees, "
-          f"seed {args.seed}", flush=True)
+          f"seed {args.seed}, {args.aug} photo changes", flush=True)
 
     history, best, start = [], (float("inf"), 0), time.time()
     for epoch in range(1, args.epochs + 1):
@@ -264,7 +286,7 @@ def main(argv=None):
 
     model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
     trained = {"method": "trunk mask model + geometry", "pack": args.pack, "epochs": args.epochs,
-               "batch_size": args.batch_size, "lr": args.lr, "seed": args.seed, "best_epoch": best[1],
+               "batch_size": args.batch_size, "lr": args.lr, "seed": args.seed, "aug": args.aug, "best_epoch": best[1],
                "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
                "seconds": round(time.time() - start, 1), "numbers": sum(x.numel() for x in model.parameters())}
     return finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_dir, run_name, trained, history)

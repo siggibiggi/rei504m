@@ -106,6 +106,15 @@ def test_fallback_gives_the_dbh_too():
     assert how == "fit" and abs(dbh - 100 * record["DBH"]) < 0.5
 
 
+def test_strong_photo_changes_keep_the_trunk_sharp():
+    torch.manual_seed(0)
+    x, y = torch.rand(3, 36, 64), torch.zeros(1, 36, 64)
+    y[:, 10:20, :] = 1.0  # the trunk
+    for _ in range(20):
+        a, m = train_seg.augment(x.clone(), y.clone(), strong=True)
+        assert a.shape == x.shape and torch.equal(m.sum(), y.sum()) and 0 <= a.min() and a.max() <= 1
+
+
 def test_mask_model_keeps_the_photo_size():
     out = TrunkSegNet(pretrained=False)(torch.randn(2, 3, 72, 128))
     assert out.shape == (2, 1, 72, 128)
@@ -178,6 +187,6 @@ def test_old_dataset_comparison_runs(tmp_path):
     summary = eval_old_dataset.main(["--run", str(run), "--data-root", str(root), "--split", str(split),
                                      "--size", "128", "72", "--check-trees", "2", "--workers", "0", "--allow-cpu",
                                      "--pictures", str(tmp_path / "pics")])
-    assert summary["old_test_trees"] == 2 and sum(summary["methods"].values()) == 2
+    assert summary["old_trees"] == 2 and sum(summary["methods"].values()) == 2
     assert (run / "predictions_old_test.csv").exists() and (run / "summary_old_test.json").exists()
-    assert sorted(os.listdir(tmp_path / "pics")) == ["old_tree_2.png", "old_tree_3.png"]
+    assert sorted(os.listdir(tmp_path / "pics")) == ["old_test_tree_2.png", "old_test_tree_3.png"]

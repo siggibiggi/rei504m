@@ -76,6 +76,8 @@ def main(argv=None):
     p.add_argument("--run", required=True, help="trained run folder with best.pt and summary.json")
     p.add_argument("--data-root", required=True, help="old dataset folder with Trees.json and images/")
     p.add_argument("--split", required=True, help="the old split (orb5k_split.json)")
+    p.add_argument("--which", choices=["test", "val"], default="test",
+                   help="val: the old validation trees, for choosing settings; test: only for the final comparison")
     p.add_argument("--trees", default=None, help="Trees.json (default: <data-root>/Trees.json)")
     p.add_argument("--size", type=int, nargs=2, default=[640, 360], help="photo size the model was trained on")
     p.add_argument("--check-trees", type=int, default=5, help="test trees used to check the camera reading")
@@ -99,13 +101,13 @@ def main(argv=None):
         records = [with_lens(r) for r in json.load(f)["Elements"]]
     with open(args.split) as f:
         split = json.load(f)
-    numbers = [int(name.split("_")[-1]) for name in split["test"]]
+    numbers = [int(name.split("_")[-1]) for name in split[args.which]]
     train_dbh = [100 * records[int(name.split("_")[-1])]["DBH"] for name in split["train"]]
     guess_cm = float(np.mean(train_dbh))
     fail_cm = fail_cm if fail_cm is not None else guess_cm
     v0 = records[numbers[0]]["Views"][0]
     full = (round(2 * v0["cy"]), round(2 * v0["cx"]))
-    print(f"device {device}, model from {args.run}, {len(numbers)} old test trees, "
+    print(f"device {device}, model from {args.run}, {len(numbers)} old {args.which} trees, "
           f"DBH counted when the geometry fails {fail_cm:.2f} cm", flush=True)
 
     loader = DataLoader(OldPhotos(args.data_root, records, numbers, tuple(args.size)), batch_size=None,
@@ -133,7 +135,7 @@ def main(argv=None):
         for t in check:
             t.photos = [Image.open(os.path.join(args.data_root, v.get("Image", f"images/tree_{t.number}_view_{k}.png")))
                         for k, v in enumerate(t.record["Views"])]
-            path = os.path.join(args.pictures, f"old_tree_{t.number}.png")
+            path = os.path.join(args.pictures, f"old_{args.which}_tree_{t.number}.png")
             ious = cp.save_picture(t, camera, path)
             print(f"picture {path} (IoU per view {', '.join(f'{x:.2f}' for x in ious)})", flush=True)
 
@@ -160,12 +162,12 @@ def main(argv=None):
                      "error_cm": round(dbh - true_cm, 3), "method": how,
                      "width_ratio": round(ratio, 3) if ratio is not None else ""})
 
-    with open(os.path.join(args.run, "predictions_old_test.csv"), "w", newline="") as f:
+    with open(os.path.join(args.run, f"predictions_old_{args.which}.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
     parts = breakdown(rows, guess_cm)
-    summary = {"run": args.run, "old_test_trees": len(rows), "camera": camera.describe(),
+    summary = {"run": args.run, "which": args.which, "old_trees": len(rows), "camera": camera.describe(),
                "camera_check_iou": {"orb_camera": orb_iou, "best": best_iou, "best_kind": best_kind},
                "failure_dbh_cm": fail_cm, "test": stats([r["error_cm"] for r in rows]),
                "width_ratio_median": float(np.median([r["width_ratio"] for r in rows if r["width_ratio"] != ""]))
@@ -173,21 +175,22 @@ def main(argv=None):
                "methods": {m: sum(r["method"] == m for r in rows) for m in ("fit", "fallback", "guess")},
                "guess_average": {"guess_dbh_cm": guess_cm, **stats([guess_cm - r["true_dbh_cm"] for r in rows])},
                "sprint2_model_same_trees_mae_cm": 3.69, "seconds": round(time.time() - start, 1)}
-    with open(os.path.join(args.run, "summary_old_test.json"), "w") as f:
+    with open(os.path.join(args.run, f"summary_old_{args.which}.json"), "w") as f:
         json.dump({**summary, "breakdown": parts}, f, indent=1)
 
     s, g = summary["test"], summary["guess_average"]
-    print(f"\nOLD DATASET TEST ({s['trees']} trees, the same as run 910922): DBH MAE {s['mae_cm']:.2f} cm "
+    print(f"\nOLD DATASET {args.which.upper()} ({s['trees']} trees, the same as run 910922): DBH MAE {s['mae_cm']:.2f} cm "
           f"(median {s['median_abs_cm']:.2f}), RMSE {s['rmse_cm']:.2f} cm, within 3 cm {s['within_3cm_pct']:.0f}%, "
           f"bias {s['bias_cm']:+.2f} cm. Measured by: {summary['methods']}", flush=True)
-    print("SPRINT 2 MODEL ON THE SAME TREES: MAE 3.69 cm, within 3 cm 50%", flush=True)
+    print("SPRINT 2 MODEL ON THE SAME TREES: " + ("MAE 3.69 cm, within 3 cm 50%" if args.which == "test"
+          else "MAE 3.74 cm"), flush=True)
     if summary["width_ratio_median"] is not None:
         print(f"Model's mask width / trunk width from Trees.json at breast height: median "
               f"{summary['width_ratio_median']:.3f} (on the new dataset, Orb's masks gave 1.003)", flush=True)
     print(f"GUESS AVERAGE ({g['guess_dbh_cm']:.1f} cm): MAE {g['mae_cm']:.2f} cm", flush=True)
-    print_table("OLD TEST by species", parts["by_species"])
-    print_table("OLD TEST by tree size (true DBH)", parts["by_size"])
-    print(f"\nResults in {args.run} (predictions_old_test.csv, summary_old_test.json)", flush=True)
+    print_table(f"OLD {args.which.upper()} by species", parts["by_species"])
+    print_table(f"OLD {args.which.upper()} by tree size (true DBH)", parts["by_size"])
+    print(f"\nResults in {args.run} (predictions_old_{args.which}.csv, summary_old_{args.which}.json)", flush=True)
     return summary
 
 
