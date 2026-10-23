@@ -52,7 +52,7 @@ def test_narrow_arc_like_orb():
 def test_trunk_far_from_the_middle_of_the_scene():
     record, _, tree = make(2, offset=(3.0, 2.0), start=0.5, step=np.radians(5))
     fit = mg.dbh_from_masks(tree, CAM, 0.0)
-    assert fit is not None and abs(200 * fit["r"] - true_dbh_cm(record)) < 1.0
+    assert "failed" not in fit and abs(200 * fit["r"] - true_dbh_cm(record)) < 1.0
     assert np.hypot(fit["cx"] - 3.0, fit["cz"] - 2.0) < 0.05
 
 
@@ -73,7 +73,7 @@ def test_camera_noise_shows_as_a_shift_not_as_a_thinner_mask():
 def test_too_few_masks_gives_no_dbh():
     record, masks, tree = make(5)
     tree.masks = masks[:3] + [None] * 4
-    assert mg.dbh_from_masks(tree, CAM, 0.0) is None
+    assert "only 3 photos" in mg.dbh_from_masks(tree, CAM, 0.0)["failed"]
 
 
 def test_two_stems_are_marked():
@@ -117,5 +117,5 @@ def test_whole_script_goes_on_past_bad_masks(tmp_path):
     assert summary["dbh_from_masks"]["mae_cm"] < 0.5
     assert 0.98 < summary["width_ratio"]["median"] < 1.02
     rows = (out / "mask_geometry.csv").read_text().splitlines()
-    assert len(rows) == 4 and "no DBH" in rows[3]
+    assert len(rows) == 4 and "only 0 photos" in rows[3]
     assert ",6,1," in rows[2]  # tree_1: 6 photos with a mask, 1 without

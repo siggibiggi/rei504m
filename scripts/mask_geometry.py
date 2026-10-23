@@ -161,8 +161,9 @@ def start_point(tree, conv, height):
 def dbh_from_masks(tree, conv, height, rounds=3):
     """Trunk circle at `height` from the masks and cameras only.
 
-    Returns {cx, cz, r, views, dropped, residual_cm} or None (fewer than MIN_VIEWS usable photos, or no
-    sensible circle). In each round the edges are measured where the trunk was found in the round before.
+    Returns {cx, cz, r, views, dropped, residual_cm}, or {"failed": reason} when fewer than MIN_VIEWS photos
+    give two trunk edges or the fit gives no positive radius (stems of about 1 cm, smaller than the camera
+    noise). In each round the edges are measured where the trunk was found in the round before.
     """
     c, result = start_point(tree, conv, height), None
     for _ in range(rounds):
@@ -186,8 +187,10 @@ def dbh_from_masks(tree, conv, height, rounds=3):
                 break
             del per_view[k_worst]
             dropped += 1
-        if len(per_view) < MIN_VIEWS or not r > 0:
-            return None
+        if len(per_view) < MIN_VIEWS:
+            return {"failed": f"no DBH: only {len(per_view)} photos give two trunk edges (need {MIN_VIEWS})"}
+        if not r > 0:
+            return {"failed": "no DBH: the fit gives no positive radius"}
         c = np.array([cx, height, cz])
         result = {"cx": cx, "cz": cz, "r": r, "views": len(per_view), "dropped": dropped,
                   "residual_cm": float(100 * np.sqrt(np.mean(miss ** 2)))}
@@ -261,11 +264,11 @@ def measure_tree(n, record, tar, index):
            "views_without_mask": sum(m is None for m in tree.masks),
            "top_of_photo_points": top_of_photo(tree, ORB_CAMERA, height), "problem": ""}
     fit = dbh_from_masks(tree, ORB_CAMERA, height)
-    if fit:
+    if "failed" not in fit:
         row.update(mask_dbh_cm=round(200 * fit["r"], 2), error_cm=round(200 * fit["r"] - true_cm, 2),
                    views_used=fit["views"], views_dropped=fit["dropped"], fit_residual_cm=round(fit["residual_cm"], 2))
     else:
-        row["problem"] = f"no DBH: fewer than {MIN_VIEWS} photos with a usable mask"
+        row["problem"] = fit["failed"]
     views = measure_views(tree, ORB_CAMERA, height)
     if views:
         oracle = 200 * float(np.median([v["oracle_r"] for v in views]))
