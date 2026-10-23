@@ -197,6 +197,36 @@ def dbh_from_masks(tree, conv, height, rounds=3):
     return result
 
 
+def fallback_dbh(tree, conv, height):
+    """DBH when the circle fit fails (stems of about 1 cm, smaller than the camera noise).
+
+    Seen from the point where the cameras look, the trunk's edges in each photo make an angle; a circle
+    seen under that angle from that distance has r = distance x sin(angle / 2). Median over the photos,
+    in metres, or None if no photo shows two edges.
+    """
+    c = start_point(tree, conv, height)
+    radii = []
+    for view, mask in zip(tree.views, tree.masks):
+        if mask is None:
+            continue
+        pair = edge_lines(conv, view, mask, c)
+        if pair is None:
+            continue
+        (p, d1), (_, d2) = pair
+        angle = np.arccos(np.clip(d1 @ d2, -1, 1))
+        radii.append(np.linalg.norm(c[[0, 2]] - p) * np.sin(angle / 2))
+    return float(np.median(radii)) if radii else None
+
+
+def measure_dbh(tree, conv, height):
+    """DBH in cm from the masks: the circle fit, else the fallback. Returns (dbh_cm or None, 'fit' / 'fallback' / '')."""
+    fit = dbh_from_masks(tree, conv, height)
+    if "failed" not in fit:
+        return 200 * fit["r"], "fit"
+    r = fallback_dbh(tree, conv, height)
+    return (200 * r, "fallback") if r is not None else (None, "")
+
+
 def measure_views(tree, conv, height):
     """Per photo, at the true breast-height circle: mask width / true width, shift of the mask's middle (cm),
     and the radius the mask gives when the trunk's true position is known (the check in point 4)."""

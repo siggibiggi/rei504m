@@ -49,6 +49,22 @@ flowchart LR
 
 ![Average DBH error on test trees: our model against guessing the average](docs/images/results_dbh_error.png)
 
+### Orb's new dataset with trunk masks (860 trees), 23 October 2026
+
+Since 22 October Orb's data also has a black and white mask of the trunk in every photo. With
+Orb's masks and the camera positions alone, the DBH can be measured by geometry, with no training:
+in each photo the two edges of the trunk at breast height are two lines from the camera that just
+touch the trunk, and the one circle touching all 14 lines is the trunk.
+
+| On 792 one-stem trees | Average error | Middle tree | Within 3 cm |
+|---|---|---|---|
+| **DBH from Orb's masks by geometry** | **0.24 cm** | **0.10 cm** | **99%** |
+| Guessing the average (27.1 cm for every tree) | 11.22 cm | | 13% |
+
+These are Orb's perfect masks. On a phone there is no mask, so a model must first draw it from the
+photo: this two-step method is being trained in Sprint 3. Almost all of the remaining error is in two
+species (Elder and Yoshino Cherry), and stems of about 1 cm are often too thin to measure.
+
 ### Orb's full dataset (5,380 trees), 12 October 2026
 
 The 78 trees with more than one stem were left out, because their list of trunk circles mixes
@@ -132,7 +148,7 @@ flowchart TB
 flowchart LR
     SP1["Sprint 1, done<br/>(until 24 Sep)<br/><br/>Requirements and plan<br/>Orb's sample analysed"]
     SP2["Sprint 2, done<br/>(until 15 Oct)<br/><br/>Supercomputer access<br/>Full pipeline, steps 1 to 6<br/>Full dataset: 3.69 cm<br/>28 tests,<br/>pipeline code in main"]
-    SP3["Sprint 3, next<br/>(until 5 Nov)<br/><br/>Stable DBH reading<br/>Camera positions<br/>and depth maps<br/>Faster loading,<br/>repeated runs"]
+    SP3["Sprint 3, now<br/>(until 5 Nov)<br/><br/>Orb's new data<br/>with trunk masks<br/>Mask model + geometry<br/>Stable DBH reading,<br/>repeated runs"]
     SP4["Sprint 4, later<br/>(until 12 Nov)<br/><br/>GPU speed and<br/>cloud cost comparison<br/>Final report,<br/>handover to Orb"]
     SP1 --> SP2 --> SP3 --> SP4
     classDef done fill:#CDEBCD,stroke:#0ca30c,stroke-width:2px,color:#1a1a1a
@@ -151,9 +167,13 @@ flowchart LR
 - All pipeline code merged into the `main` branch through reviewed pull requests (13 and 14 October).
 
 **Next: Sprint 3 (until Gate 3 on 5 November)**
-- Read the DBH exactly at breast height, so results stop jumping between epochs.
-- Give the model the camera positions and the depth maps, so it knows how far away the tree is.
-- Pack the data into a few big files, so training is faster.
+- Orb's new dataset (22 October): read its `.tar` directly, pack it into two big files so training
+  is faster, and a train / validation / test split that never changes when Orb adds trees.
+- The two-step method: a model draws the trunk mask in each photo, then the DBH comes from the
+  7 masks by geometry (0.24 cm with Orb's own masks).
+- Model size and speed for the phone (first numbers: 29 MB in half precision).
+- Read the DBH exactly at breast height, so results stop jumping between epochs, and give the model
+  the camera positions, so it knows how far away the tree is (Orb's camera records no depth).
 - Train each setting several times, each time with different random choices (for example the
   order the trees are shown in), to see how much the results change from run to run.
 - Check the accuracy by tree size and by species.
@@ -192,7 +212,7 @@ python -m pip install torch torchvision numpy pillow pytest
 python -m pytest -q
 ```
 
-All 28 tests should pass. On a normal laptop this takes about one to two minutes. They use small
+All 55 tests should pass. On a normal laptop this takes about one to two minutes. They use small
 made-up data, so no Orb data is needed.
 
 ### On DEEP: the whole pipeline on Orb's full dataset
@@ -261,7 +281,15 @@ Good to know:
 | `src/metrics.py` | DBH error in cm, RMSE, within 3 cm, guessing the average |
 | `scripts/train.py` | Step 5: the loss function used in training (with extra weight on the radius); trains, keeps the best epoch, tests, writes the results |
 | `scripts/*.sbatch` | Step 6: jobs for the DEEP and JURECA supercomputers |
-| `tests/` | 28 automatic tests |
+| `scripts/evaluate.py` | DBH error of a finished run by species and by tree size |
+| `src/data/orb.py` | Orb's new `.tar` datasets: reads single files without unpacking, tree names, the split that never changes |
+| `scripts/pack_orb.py` | Packs a `.tar` dataset into two big files for fast training |
+| `src/seg_model.py` | The trunk mask model (ResNet18 with a U-Net decoder) |
+| `scripts/train_seg.py` | Trains the trunk mask model and measures the DBH its masks give on the test trees |
+| `scripts/check_projection.py` | Checks that Orb's camera numbers line up with the photos and masks |
+| `scripts/mask_geometry.py` | The geometry: DBH from 7 masks and the cameras; also measures Orb's masks |
+| `scripts/model_size_speed.py` | Model size and speed on a CPU, for the phone question |
+| `tests/` | 55 automatic tests |
 | `DATA_CONTRACT.md` | The agreed format of the data passed from one step of the pipeline to the next |
 | `docs/JSC_GUIDE.md` | Step-by-step guide to running the whole pipeline on JSC |
 | `docs/images/` | Pictures used in this README |
