@@ -148,9 +148,59 @@ Orb's big dataset is not copied: the parser and the loader read it where Orb put
 | Section 5, model and loss | Siggi |
 | Section 5, training script and metrics, cluster jobs | Soukaïna |
 
+## 8. Orb's packed datasets (PROPOSED for version 0.3, 23 October 2026)
+
+Proposed by Soukaïna; it becomes part of the contract when all three agree in the pull request review.
+
+Since 22 October Orb publishes the data as one file per snapshot, readable from DEEP and JURECA:
+`/p/project1/training2654/orb/dataset_<date>.tar` (first: `dataset_oct21.tar`, 860 trees, 12.3 GB).
+Orb adds trees over time. Inside: `<folder>/Trees.json` and `<folder>/images/` with, per tree and view,
+the photo `tree_<n>_view_<v>.png` (1280 x 720) and a black and white trunk mask
+`tree_<n>_view_<v>-TrunkMask.png`. The files are in random order. There are no depth images any more.
+
+Trees.json has the same tree fields as in section 1. Each view now also has `Image` and `TrunkMask`
+(file names), `fx = fy = 640`, `cx = 640`, `cy = 360` (a lens 90 degrees wide) and Unreal's 4 x 4
+projection matrix `M11` to `M44` (the same lens).
+
+Checked on the data (`scripts/check_projection.py`, `scripts/mask_geometry.py`, 22 and 23 October):
+- Camera reading: an OpenGL camera (looks along its -Z, X is image right, Y is image up). The quaternion
+  read as (W, Y, X, -Z) is the world-to-camera rotation, the same as (W, -Y, -X, Z) as camera-to-world.
+  It is `ORB_CAMERA` in `scripts/mask_geometry.py`. The true trunk drawn this way covers the masks with
+  IoU 0.82 to 0.97.
+- The photos are turned 90 degrees: world up is at the left of the image in all 860 trees.
+- The masks show the trunk only, and are as wide as the true trunk at breast height (median width ratio
+  1.003), except Elder and Yoshino Cherry, where they are 1.2 to 2 times wider than the circle.
+- The camera noise moves the trunk about 1 cm in the photos (median), mostly the same for all 7 views.
+- `tree_270` and `tree_273` have empty masks in all 7 views (reported to Orb).
+
+Tree id: Orb's own number from the file names (`tree_<n>`, `src/data/orb.py: tree_name`), not the place
+in the list, so it does not change when Orb adds trees.
+
+Split: each tree's group comes from its name alone (`src/data/orb.py: split_of`, a hash): about 80 percent
+train, 10 percent validation, 10 percent test. A tree never changes group when trees are added. Trees with
+two stems (section 3 rule, sideways jump above 0.3 m) are marked and reported apart.
+
+Packed for training (`scripts/pack_orb.py`, in `$GROUP_DIR/processed/orb_<date>_<width>`):
+
+| File | Content |
+|---|---|
+| `images.npy` | uint8 [rows, H, W, 3], one row per photo, the 7 photos of a tree one after the other (default 640 x 360) |
+| `masks.npy` | uint8 [rows, H, W], 0 to 255: the share of each pixel that is trunk |
+| `meta.json` | per tree: name, place in Trees.json (`n`), species, DBH in cm, `multi_stem`, `empty_masks`, `split`, first `row` |
+| `trees.json` | the Trees.json entries (circles and cameras), for the geometry |
+| `split.json` | tree names per group |
+| `tar_index.json` | where each file starts in the .tar, and its size |
+
+Trunk mask model (`src/seg_model.py`): input one photo, normalised with the ImageNet mean and spread,
+[B, 3, H, W]; output one trunk logit per pixel, [B, 1, H, W]. For the DBH the logits are scaled to Orb's
+photo size, a logit above 0 is trunk, and the 7 masks go to `scripts/mask_geometry.py: measure_dbh`
+(circle fit, else fallback). If both fail, the average training DBH is counted, so no tree is left out.
+
 ## Open questions
 
-- Orb: confirm the ±1.3 m range and the 3 cm target.
-- Orb: should multi-stem trees be split into separate stems, or only the main stem kept?
+- Orb: confirm the ±1.3 m range and the 3 cm target. Answered 15 October: both confirmed.
+- Orb: should multi-stem trees be split into separate stems, or only the main stem kept? Answered
+  15 October: they can be left out.
 - Orb: how should the overlap between predicted and true circles be measured?
-- Big dataset: split, multi-stem detection and fast loading (Sprint 3).
+- Big dataset: split, multi-stem detection and fast loading (Sprint 3). Proposed in section 8.
+- Orb (asked 23 October): will the phone give a trunk mask, or must our model draw it?

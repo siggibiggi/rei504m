@@ -244,3 +244,111 @@ NPZ=sample_v2.npz sbatch scripts/deep_train.sbatch --radius-weight 5
   use.
 - The GPU time of `joaiml` is shared by the whole course. Test on the small sample first and do
   not start the same long job twice.
+
+---
+
+## 8. Orb's new dataset: trunk masks and the two-step method (Sprint 3)
+
+Since 22 October Orb publishes the data as one `.tar` file per snapshot:
+`/p/project1/training2654/orb/dataset_oct21.tar` (860 trees, readable from DEEP and JURECA). Each photo
+now has a black and white **trunk mask**, and there are no depth images. The format is in
+[DATA_CONTRACT.md](../DATA_CONTRACT.md), section 8.
+
+The new method has two steps: a model draws the trunk mask in each of a tree's 7 photos, then the DBH
+comes from the 7 masks and the cameras by geometry. With Orb's own masks the geometry alone gives a DBH
+error of 0.24 cm on 792 trees, so the question is how well the model draws the masks.
+
+### Step A: as before, but export the group folder
+
+```bash
+cd ~/rei504m
+git pull
+module load Stages/2024 GCCcore/.12.3.0 PyTorch/2.1.2 torchvision/0.16.2
+export GROUP_DIR=$(grep -m1 '^GROUP_DIR=' scripts/deep_train.sbatch | cut -d= -f2)
+```
+
+`export` passes `GROUP_DIR` on to the jobs. The new job files read the group folder from it, so its path
+is not written in them.
+
+### Step B: check that the pretrained ResNet18 is in the group folder (only once)
+
+```bash
+export TORCH_HOME=$GROUP_DIR/torch_cache
+ls $TORCH_HOME/hub/checkpoints/
+```
+
+You should see `resnet18-f37072fd.pth`. If not, download it once here on the login node (it has internet,
+the GPU nodes may not): `python -c "import torchvision; torchvision.models.resnet18(weights='DEFAULT')"`.
+
+### Step C: pack the dataset (once per snapshot, a few minutes)
+
+```bash
+sbatch scripts/deep_pack_orb.sbatch
+```
+
+This reads every photo and mask straight from the `.tar`, makes them 640 x 360, and writes two big files
+(`images.npy`, `masks.npy`) plus `meta.json`, `trees.json` and `split.json` to
+`$GROUP_DIR/processed/orb_oct21_640`. Training then reads these directly, with no PNG decoding. The log
+`slurm-rei504m_pack-<job>.out` (in `~/rei504m`) ends with a line like
+`packed 860 trees (6020 photos at 640 x 360) ... {'train': ..., 'val': ..., 'test': ...}`.
+
+The split comes from each tree's name, so a tree never changes group when Orb adds trees. For a new
+snapshot: `TAR=/p/project1/training2654/orb/dataset_<date>.tar PACK=orb_<date>_640 sbatch scripts/deep_pack_orb.sbatch`.
+
+### Step D: train the mask model and measure the DBH (about 30 to 60 minutes)
+
+```bash
+sbatch scripts/deep_train_seg.sbatch
+```
+
+Every epoch the log shows the mask overlap (IoU) and the DBH error on the validation trees; the epoch with
+the smallest DBH error is kept. At the end the test trees are measured once:
+
+```
+TEST (... one-stem trees, best epoch ...): DBH MAE ... cm ...  Measured by: {'fit': ..., 'fallback': ..., 'guess': ...}
+SAME GEOMETRY ON ORB'S MASKS (the best the masks can give): MAE ... cm
+GUESS AVERAGE (...): MAE ... cm
+```
+
+followed by the error per species and per tree size. `fit` is the circle fit, `fallback` the simpler
+measurement for very thin stems, `guess` a tree where both failed and the average was counted.
+
+Results are in `$GROUP_DIR/runs/seg_<job>_seed0`. The small files (`summary.json`, `history.json`,
+`predictions_test.csv`, `breakdown_test.json`) are also copied to `~/rei504m_results/`, which you can open
+and download in Jupyter's file browser.
+
+### Step E: repeat with other seeds (how much do the results vary?)
+
+```bash
+for s in 1 2; do SEED=$s sbatch scripts/deep_train_seg.sbatch; done
+```
+
+### Step F: measure a trained run again, and compare on the old dataset
+
+`--eval-only` measures a trained run again without training (the first results are kept as `*_first.*`):
+
+```bash
+sbatch scripts/deep_train_seg.sbatch --eval-only $GROUP_DIR/runs/seg_<job>_seed<seed>
+```
+
+The fair comparison with the Sprint 2 model (3.69 cm on the old dataset's 531 test trees): the trained mask
+model draws the masks of those same trees, and the geometry measures them.
+
+```bash
+RUN=seg_<job>_seed<seed> sbatch scripts/deep_eval_old.sbatch
+```
+
+The log first checks which camera reading fits the masks the model drew, then prints `OLD DATASET TEST`
+next to `SPRINT 2 MODEL ON THE SAME TREES`.
+
+### Checks you can run on a login node (no GPU, a few minutes)
+
+| Command | What it checks |
+|---|---|
+| `python scripts/check_projection.py --tar /p/project1/training2654/orb/dataset_oct21.tar --trees <Trees.json> --tree 0 1 2` | That the camera numbers line up with the masks; saves a picture per tree in `~/projection_check` |
+| `python scripts/mask_geometry.py --tar /p/project1/training2654/orb/dataset_oct21.tar --trees <Trees.json>` | Mask width, camera noise and the DBH from Orb's masks for all trees; results in `~/mask_geometry` |
+| `python scripts/model_size_speed.py` | Model size and speed on a CPU (also runs on a laptop) |
+
+`<Trees.json>` is the file taken out of the `.tar` once:
+`mkdir -p $GROUP_DIR/raw/orb_oct21 && tar -xf /p/project1/training2654/orb/dataset_oct21.tar -C $GROUP_DIR/raw/orb_oct21 Saved/dataset_oct21/Trees.json`,
+then `$GROUP_DIR/raw/orb_oct21/Saved/dataset_oct21/Trees.json`.
