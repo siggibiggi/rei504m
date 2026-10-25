@@ -1,0 +1,220 @@
+"""Orb's packed datasets end to end on fake data: .tar -> pack -> trunk mask model -> DBH by geometry."""
+import io
+import json
+import os
+import sys
+import tarfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+
+import numpy as np
+import torch
+from PIL import Image
+import mask_geometry as mg
+import pack_orb
+import train_seg
+from data.orb import TarIndex, is_multi_stem, split_of, stable_split, tree_name
+from seg_model import TrunkSegNet
+from test_check_projection import as_tree, fake_tree
+
+CAM = mg.ORB_CAMERA
+SIZE = (256, 144)  # small photos keep the tests fast
+
+
+def photo_with_trunk(mask, rng):
+    """A fake photo: noisy background with a brown trunk where the mask is, so a model has something to see."""
+    img = rng.integers(60, 200, (*mask.shape, 3)).astype(np.uint8)
+    img[mask] = [110, 80, 50]
+    return Image.fromarray(img)
+
+
+def make_orb_tar(tmp_path, numbers, folder="Saved/dataset_test/", same_shape=False):
+    """A .tar in Orb's layout (Trees.json and images/ inside one folder, files in shuffled order).
+
+    Every tree leans a little differently, so each has its own shape; same_shape=True makes them copies.
+    """
+    rng = np.random.default_rng(0)
+    made = [fake_tree(n, CAM, sideways=True, circles=120, size=SIZE, start=0.4 * i, step=np.radians(5),
+                      lean=(0.03, 0.01) if same_shape else (0.02 + 0.004 * i, 0.01))
+            for i, n in enumerate(numbers)]
+    files = {"Trees.json": json.dumps({"Elements": [rec for rec, _ in made]}).encode()}
+    for rec, masks in made:
+        for v, mask in zip(rec["Views"], masks):
+            for name, img in [(v["Image"], photo_with_trunk(mask, rng)),
+                              (v["TrunkMask"], Image.fromarray(mask.astype(np.uint8) * 255))]:
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                files[name] = buf.getvalue()
+    names = list(files)
+    rng.shuffle(names)
+    path = tmp_path / "dataset_test.tar"
+    with tarfile.open(path, "w") as tf:
+        for name in names:
+            info = tarfile.TarInfo(folder + name)
+            info.size = len(files[name])
+            tf.addfile(info, io.BytesIO(files[name]))
+    return path, made
+
+
+def numbers_with_every_split(train=4, val=2, test=2):
+    """Tree numbers whose names fall into each group, since the group comes from the name."""
+    want, picked = {"train": train, "val": val, "test": test}, []
+    for n in range(500):
+        s = split_of(f"tree_{n}")
+        if want[s] > 0:
+            want[s] -= 1
+            picked.append(n)
+        if not any(want.values()):
+            return picked
+    raise AssertionError("not enough names")
+
+
+def test_tar_index_reads_files_and_is_saved(tmp_path):
+    path, made = make_orb_tar(tmp_path, [3, 7])
+    cache = tmp_path / "index.json"
+    index = TarIndex(str(path), str(cache))
+    assert cache.exists() and index.folder == "Saved/dataset_test/"
+    assert [tree_name(r) for r in index.trees_json()] == ["tree_3", "tree_7"]
+    photo = Image.open(io.BytesIO(index.read("images/tree_7_view_6.png")))
+    assert photo.size == SIZE
+    again = TarIndex(str(path), str(cache))  # read from the saved index
+    assert again.files == index.files and again.has("images/tree_3_view_0-TrunkMask.png")
+
+
+def test_split_never_changes_when_trees_are_added():
+    first = stable_split([f"tree_{n}" for n in range(1000)])
+    more = stable_split([f"tree_{n}" for n in range(3000)])
+    for group in ("train", "val", "test"):
+        assert set(first[group]) <= set(more[group])
+    shares = {g: len(v) / 3000 for g, v in more.items()}
+    assert abs(shares["test"] - 0.1) < 0.02 and abs(shares["val"] - 0.1) < 0.02
+
+
+def test_two_stems():
+    record, _ = fake_tree(0, CAM, circles=40)
+    assert not is_multi_stem(record)
+    record["Circles"][30]["Centre"] = "X=0.9 Y=4.0 Z=0.0"
+    assert is_multi_stem(record)
+
+
+def test_fallback_gives_the_dbh_too():
+    record, masks = fake_tree(0, CAM, circles=300, size=(1280, 720), sideways=True)
+    tree = as_tree(0, record, masks)
+    assert abs(200 * mg.fallback_dbh(tree, CAM, 0.0) - 100 * record["DBH"]) < 1.5
+    dbh, how = mg.measure_dbh(tree, CAM, 0.0)
+    assert how == "fit" and abs(dbh - 100 * record["DBH"]) < 0.5
+
+
+def test_strong_photo_changes_keep_the_trunk_sharp():
+    torch.manual_seed(0)
+    x, y = torch.rand(3, 36, 64), torch.zeros(1, 36, 64)
+    y[:, 10:20, :] = 1.0  # the trunk
+    for _ in range(20):
+        a, m = train_seg.augment(x.clone(), y.clone(), strong=True)
+        assert a.shape == x.shape and torch.equal(m.sum(), y.sum()) and 0 <= a.min() and a.max() <= 1
+
+
+def test_mask_model_keeps_the_photo_size():
+    out = TrunkSegNet(pretrained=False)(torch.randn(2, 3, 72, 128))
+    assert out.shape == (2, 1, 72, 128)
+
+
+def test_duplicate_trees_share_a_group(tmp_path):
+    a = next(n for n in range(500) if split_of(f"tree_{n}") == "train")
+    b = next(n for n in range(a + 1, 500) if split_of(f"tree_{n}") == "test")
+    path, _ = make_orb_tar(tmp_path, [b, a], same_shape=True)  # one tree under two numbers
+    meta = pack_orb.main(["--tar", str(path), "--out", str(tmp_path / "pack"), "--size", "64", "36", "--workers", "0"])
+    by_name = {t["name"]: t for t in meta["trees"]}
+    assert by_name[f"tree_{b}"]["split"] == by_name[f"tree_{a}"]["split"] == "train"  # the lower number decides
+    assert by_name[f"tree_{b}"]["duplicate_of"] == f"tree_{a}" and by_name[f"tree_{a}"]["duplicate_of"] == ""
+
+
+def test_pack_then_train_then_measure(tmp_path):
+    numbers = numbers_with_every_split()
+    path, made = make_orb_tar(tmp_path, numbers)
+    pack = tmp_path / "pack"
+    meta = pack_orb.main(["--tar", str(path), "--out", str(pack), "--size", "128", "72", "--workers", "0"])
+    images = np.load(pack / "images.npy", mmap_mode="r")
+    masks = np.load(pack / "masks.npy", mmap_mode="r")
+    assert images.shape == (7 * len(numbers), 72, 128, 3) and masks.shape == (7 * len(numbers), 72, 128)
+    assert meta["full_size"] == list(SIZE)
+    assert 0 < masks.max() == 255 and len(np.unique(masks)) > 2  # soft edges after shrinking
+    assert {t["split"] for t in meta["trees"]} == {"train", "val", "test"}
+
+    summary = train_seg.main(["--pack", str(pack), "--runs", str(tmp_path / "runs"), "--epochs", "1",
+                              "--batch-size", "4", "--workers", "0", "--allow-cpu", "--no-pretrained",
+                              "--copy-to", str(tmp_path / "copy")])
+    assert summary["test_one_stem"]["trees"] == 2
+    assert sum(summary["test_methods"].values()) == 2  # no test tree is left out
+    assert summary["test_orb_masks"]["trees"] == 2 and summary["test_orb_masks"]["mae_cm"] < 2.0
+    assert sum(summary["test_orb_masks_methods"].values()) == 2  # counted the same way as the model
+    run = tmp_path / "runs" / os.listdir(tmp_path / "runs")[0]
+    for name in ("best.pt", "summary.json", "history.json", "predictions_test.csv", "breakdown_test.json"):
+        assert (run / name).exists()
+    copied = tmp_path / "copy" / run.name
+    assert sorted(os.listdir(copied)) == ["breakdown_test.json", "history.json", "predictions_test.csv", "summary.json"]
+    assert isinstance(summary["flips"], bool) and "failure_dbh_cm" in summary  # chosen on train and val trees
+
+    again = train_seg.main(["--pack", str(pack), "--eval-only", str(run), "--workers", "0", "--allow-cpu",
+                            "--copy-to", ""])  # measure the trained run again, without training
+    assert again["best_epoch"] == summary["best_epoch"] and again["test_one_stem"]["trees"] == 2
+    assert (run / "summary_first.json").exists() and (run / "predictions_test_first.csv").exists()
+
+
+def test_old_dataset_comparison_runs(tmp_path):
+    """The old dataset has photos but no masks: the trained model draws them, the geometry measures."""
+    import eval_old_dataset
+    made = [fake_tree(n, CAM, sideways=True, circles=120, size=SIZE, start=0.4 * n, step=np.radians(5),
+                      lean=(0.02 + 0.004 * n, 0.01)) for n in range(4)]
+    root = tmp_path / "old"
+    (root / "images").mkdir(parents=True)
+    rng = np.random.default_rng(1)
+    records = []
+    for rec, masks in made:
+        for v, mask in zip(rec["Views"], masks):
+            photo_with_trunk(mask, rng).save(root / v["Image"])
+        rec = dict(rec, Views=[{k: x for k, x in v.items() if k not in ("TrunkMask", "fx", "fy", "cx", "cy")}
+                               for v in rec["Views"]])  # like the old files: no masks (lens filled in by default)
+        records.append(rec)
+    (root / "Trees.json").write_text(json.dumps({"Elements": records}))
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"train": ["tree_0", "tree_1"], "val": [], "test": ["tree_2", "tree_3"]}))
+    run = tmp_path / "run"
+    run.mkdir()
+    torch.save(TrunkSegNet(pretrained=False).state_dict(), run / "best.pt")
+    (run / "summary.json").write_text(json.dumps({"failure_dbh_cm": 1.0}))
+    summary = eval_old_dataset.main(["--run", str(run), "--data-root", str(root), "--split", str(split),
+                                     "--size", "128", "72", "--check-trees", "2", "--workers", "0", "--allow-cpu",
+                                     "--pictures", str(tmp_path / "pics")])
+    assert summary["old_trees"] == 2 and sum(summary["methods"].values()) == 2
+    assert (run / "predictions_old_test.csv").exists() and (run / "summary_old_test.json").exists()
+    assert sorted(os.listdir(tmp_path / "pics")) == ["old_test_tree_2.png", "old_test_tree_3.png"]
+
+
+def test_old_model_can_be_measured_on_the_new_data(tmp_path):
+    """The Sprint 2 model's format is made from a pack, and evaluate.py measures it on the same test trees."""
+    import evaluate
+    import old_model_on_orb
+    import train
+    numbers = numbers_with_every_split(3, 1, 2)
+    path, _ = make_orb_tar(tmp_path, numbers)
+    pack = tmp_path / "orb_test_64"
+    pack_orb.main(["--tar", str(path), "--out", str(pack), "--size", "64", "36", "--workers", "0"])
+    npz, split = old_model_on_orb.main(["--pack", str(pack), "--out", str(tmp_path / "processed"),
+                                        "--photos", str(tmp_path / "photos")])
+    d = np.load(npz)
+    assert d["circles"].shape == (len(numbers), 64, 7) and d["poses"].shape == (len(numbers), 7, 7)
+    test_names = json.loads(open(split).read())["test"]
+    assert len(test_names) == 2 and len(os.listdir(tmp_path / "photos" / "images")) == 14
+
+    run = tmp_path / "run_910922"
+    run.mkdir()
+    torch.save(train.TinyCircleModel().state_dict(), run / "best.pt")
+    (run / "summary.json").write_text(json.dumps({"model": "tiny", "npz": "orb5k_v2.npz",
+                                                  "test": {"dbh_mae_cm": 3.69, "trees": 531}}))
+    out = run / "on_orb_test"
+    evaluate.main(["--run", str(run), "--data-root", str(tmp_path / "photos"), "--npz", npz, "--split", split,
+                   "--splits", "test", "--out", str(out), "--allow-cpu"])
+    assert sorted(os.listdir(out)) == ["breakdown_test.json", "predictions_test.csv"]
+    assert not (run / "predictions_test.csv").exists()  # the run's own first results are not touched
