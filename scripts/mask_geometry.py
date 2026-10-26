@@ -240,6 +240,56 @@ def measure_dbh(tree, conv, height):
     return dbh, how
 
 
+TRUNK_HEIGHTS = (0.7, 1.0, 1.3, 1.6, 1.9)  # metres above the ground where the 3D trunk is measured
+
+
+def trunk_from_masks(tree, conv, ground, heights=TRUNK_HEIGHTS):
+    """The 3D trunk from the masks and cameras only: a straight trunk that may lean and taper.
+
+    A circle is fitted at each height (as for the DBH); circles whose radius is far from the others are left
+    out, then a line through the rest gives the centre and the radius at any height. With one circle the trunk
+    is upright and even; with none, the fallback radius at breast height around the point where the cameras
+    look. Returns {centre: (x, z) at breast height, lean: (dx, dz) per metre up, r, taper: dr per metre up,
+    circles, how: 'line' / 'one circle' / 'fallback'} or None. The true circles of Trees.json are never used.
+    """
+    breast = ground + 1.3
+    found = []
+    for h in heights:
+        fit = dbh_from_masks(tree, conv, ground + h)
+        if "failed" not in fit:
+            found.append((ground + h, fit["cx"], fit["cz"], fit["r"]))
+    if found:
+        r_mid = float(np.median([f[3] for f in found]))
+        found = [f for f in found if abs(f[3] - r_mid) <= 0.3 * r_mid + 0.01]  # a branch or a wrong edge
+    if len(found) >= 2:
+        f = np.array(found)
+        A = np.stack([np.ones(len(f)), f[:, 0] - breast], axis=1)
+        (x0, dx), (z0, dz), (r0, dr) = (np.linalg.lstsq(A, f[:, k], rcond=None)[0] for k in (1, 2, 3))
+        # circles only 1.2 m apart: keep the lean and the taper within what trunks do, for the drawing far away
+        # (a trunk gets thinner going up, at most a little wider where it meets the roots)
+        dx, dz, dr = np.clip(dx, -0.5, 0.5), np.clip(dz, -0.5, 0.5), np.clip(dr, -0.05, 0.01)
+        return {"centre": (x0, z0), "lean": (dx, dz), "r": r0, "taper": dr, "circles": len(f), "how": "line"}
+    if len(found) == 1:
+        _, x0, z0, r0 = found[0]
+        return {"centre": (x0, z0), "lean": (0.0, 0.0), "r": r0, "taper": 0.0, "circles": 1, "how": "one circle"}
+    r0 = fallback_dbh(tree, conv, breast)
+    if r0 is None:
+        return None
+    aim = start_point(tree, conv, breast)
+    return {"centre": (aim[0], aim[2]), "lean": (0.0, 0.0), "r": r0, "taper": 0.0, "circles": 0, "how": "fallback"}
+
+
+def trunk_circles(trunk, ground, low=-0.5, high=4.0, step=0.1):
+    """Centres, normals and radii of the 3D trunk from trunk_from_masks, every `step` metres between the heights."""
+    breast = ground + 1.3
+    ys = ground + np.arange(low, high + step / 2, step)
+    (x0, z0), (dx, dz) = trunk["centre"], trunk["lean"]
+    centres = np.stack([x0 + dx * (ys - breast), ys, z0 + dz * (ys - breast)], axis=1)
+    axis = np.array([dx, 1.0, dz]) / np.linalg.norm([dx, 1.0, dz])
+    radii = np.clip(trunk["r"] + trunk["taper"] * (ys - breast), 0.002, None)
+    return centres, np.tile(axis, (len(ys), 1)), radii
+
+
 def true_centre(tree, height):
     """The true trunk centre (x, z) at `height`, between the two nearest circles of Trees.json."""
     order = np.argsort(tree.centres[:, 1])

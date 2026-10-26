@@ -11,8 +11,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import numpy as np
 import torch
 from PIL import Image
+import make_hints
 import mask_geometry as mg
 import pack_orb
+import pytest
 import train_seg
 from data.orb import TarIndex, is_multi_stem, split_of, stable_split, tree_name
 from seg_model import TrunkSegNet
@@ -120,6 +122,39 @@ def test_mask_model_keeps_the_photo_size():
     assert out.shape == (2, 1, 72, 128)
 
 
+def test_hint_model_starts_like_the_first_model():
+    torch.manual_seed(0)
+    first = TrunkSegNet(pretrained=False).eval()
+    second = TrunkSegNet(pretrained=False, in_channels=4).eval()
+    second.load_weights(first.state_dict())  # the hint channel starts at zero
+    x, hint = torch.randn(1, 3, 72, 128), torch.rand(1, 1, 72, 128)
+    with torch.no_grad():
+        assert torch.allclose(first(x), second(torch.cat([x, hint], 1)), atol=1e-5)
+
+
+def test_hint_flips_with_the_photo_and_is_jittered():
+    torch.manual_seed(0)
+    x, y = torch.rand(3, 36, 64), torch.zeros(1, 36, 64)
+    y[:, 10:20, 5:40] = 1.0  # a trunk that is not symmetric, so every flip shows
+    for _ in range(10):
+        a, m, h = train_seg.augment(x.clone(), y.clone(), hint=y.clone())
+        assert torch.equal(m, h)  # the hint is flipped exactly like the mask
+    for _ in range(30):
+        j = train_seg.jitter_hint(y.clone())
+        assert j.shape == y.shape and 0 <= j.min() and j.max() <= 1
+
+
+def test_hint_is_the_trunk_and_never_uses_the_true_circles():
+    record, masks = fake_tree(0, CAM, circles=300, size=(1280, 720), sideways=True, lean=(0.06, 0.02))
+    tree = as_tree(0, record, masks)
+    hints, trunk = make_hints.hint_for_tree(tree, CAM, record["GroundLevel"], (360, 640), 0.5)
+    small = [np.asarray(Image.fromarray(m).resize((640, 360))) for m in masks]
+    assert trunk["how"] == "line" and min(make_hints.iou(h, m) for h, m in zip(hints, small)) > 0.9
+    tree.centres[:], tree.radii[:], tree.rings[:] = 0.0, 1.0, 0.0  # wrong true circles: the same hint
+    again, _ = make_hints.hint_for_tree(tree, CAM, record["GroundLevel"], (360, 640), 0.5)
+    assert all(np.array_equal(a, b) for a, b in zip(hints, again))
+
+
 def test_duplicate_trees_share_a_group(tmp_path):
     a = next(n for n in range(500) if split_of(f"tree_{n}") == "train")
     b = next(n for n in range(a + 1, 500) if split_of(f"tree_{n}") == "test")
@@ -167,6 +202,19 @@ def test_pack_then_train_then_measure(tmp_path):
                             "--copy-to", ""])  # measure the trained run again, without training
     assert again["best_epoch"] == summary["best_epoch"] and again["test_one_stem"]["trees"] == 2
     assert (run / "summary_first.json").exists() and (run / "predictions_test_first.csv").exists()
+
+    # the second model: hints from the first model's masks of all 7 photos and the cameras
+    made_hints = make_hints.main(["--pack", str(pack), "--run", str(run), "--allow-cpu"])
+    hints = np.load(made_hints["hints"], mmap_mode="r")
+    assert hints.shape == masks.shape and sum(made_hints["how"].values()) == len(numbers)
+    second = train_seg.main(["--pack", str(pack), "--runs", str(tmp_path / "runs2"), "--epochs", "1",
+                             "--batch-size", "4", "--workers", "0", "--allow-cpu", "--hints", made_hints["hints"],
+                             "--init", str(run), "--copy-to", ""])
+    assert second["hints"] == made_hints["hints"] and second["init"] == str(run)
+    assert second["test_one_stem"]["trees"] == 2 and sum(second["test_methods"].values()) == 2
+    run2 = tmp_path / "runs2" / os.listdir(tmp_path / "runs2")[0]
+    with pytest.raises(SystemExit):  # a model that reads hints cannot be measured without them
+        train_seg.main(["--pack", str(pack), "--eval-only", str(run2), "--workers", "0", "--allow-cpu", "--copy-to", ""])
 
 
 def test_old_dataset_comparison_runs(tmp_path):

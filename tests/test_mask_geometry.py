@@ -99,6 +99,18 @@ def test_a_failed_fit_still_gives_a_centre():
     assert mg.centre_error_cm(tree, centre, 0.0) < 1.0  # where the cameras look, here right at the trunk
 
 
+def test_the_3d_trunk_leans_and_tapers_like_the_tree():
+    record, _, tree = make(9, lean=(0.08, -0.04))  # 8 cm and -4 cm sideways per metre up; radius 2 cm less per metre
+    trunk = mg.trunk_from_masks(tree, CAM, record["GroundLevel"])
+    assert trunk["how"] == "line" and trunk["circles"] >= 4
+    assert abs(trunk["lean"][0] - 0.08) < 0.02 and abs(trunk["lean"][1] + 0.04) < 0.02
+    assert abs(trunk["taper"] + 0.02) < 0.015
+    assert abs(200 * trunk["r"] - true_dbh_cm(record)) < 1.0
+    centres, normals, radii = mg.trunk_circles(trunk, record["GroundLevel"])
+    k = int(np.argmin(np.abs(centres[:, 1])))  # breast height
+    assert mg.centre_error_cm(tree, centres[k, [0, 2]], 0.0) < 1.0 and np.allclose(np.linalg.norm(normals, axis=1), 1)
+
+
 def test_two_stems_are_marked():
     record, _, tree = make(6)
     assert not mg.is_multi_stem(tree)
