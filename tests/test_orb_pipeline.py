@@ -149,7 +149,14 @@ def test_pack_then_train_then_measure(tmp_path):
     assert sum(summary["test_methods"].values()) == 2  # no test tree is left out
     assert summary["test_orb_masks"]["trees"] == 2 and summary["test_orb_masks"]["mae_cm"] < 2.0
     assert sum(summary["test_orb_masks_methods"].values()) == 2  # counted the same way as the model
+    assert summary["test_centre"]["trees"] == 2  # every tree gets a centre
+    fit_only = summary["test_centre_fit"].get("trees", 0)
+    assert fit_only == summary["test_methods"]["fit"]  # the circle fit alone ...
+    assert summary["test_centre_where_cameras_look"].get("trees", 0) == fit_only  # ... against the same trees
+    assert summary["test_orb_masks_centre"]["trees"] == 2 and summary["test_orb_masks_centre"]["median_cm"] < 3.0
     run = tmp_path / "runs" / os.listdir(tmp_path / "runs")[0]
+    header = (run / "predictions_test.csv").read_text().splitlines()[0].split(",")
+    assert {"centre_error_cm", "orb_mask_centre_error_cm", "aim_centre_error_cm"} <= set(header)
     for name in ("best.pt", "summary.json", "history.json", "predictions_test.csv", "breakdown_test.json"):
         assert (run / name).exists()
     copied = tmp_path / "copy" / run.name

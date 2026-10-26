@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 import numpy as np
 import mask_geometry as mg
+import train_seg
 from test_check_projection import as_tree, fake_tree, write_dataset
 
 CAM = mg.ORB_CAMERA
@@ -76,11 +77,34 @@ def test_too_few_masks_gives_no_dbh():
     assert "only 3 photos" in mg.dbh_from_masks(tree, CAM, 0.0)["failed"]
 
 
+def test_the_whole_circle_at_breast_height():
+    record, _, tree = make(7, lean=(0.05, -0.03))
+    dbh, how, centre = mg.measure_circle(tree, CAM, 0.0)
+    assert how == "fit" and abs(dbh - true_dbh_cm(record)) < 0.5
+    assert mg.centre_error_cm(tree, centre, 0.0) < 1.0  # the circle is where the trunk is
+    assert mg.measure_dbh(tree, CAM, 0.0) == (dbh, how)  # the DBH is the same as before
+
+
+def test_true_centre_lies_between_two_circles():
+    _, _, tree = make(8, circles=40, lean=(0.1, 0.0))  # a circle every 19 cm, leaning 10 cm per metre
+    assert np.allclose(mg.true_centre(tree, 1.0), [0.06 + 0.1 * 1.0, 0.04], atol=1e-6)
+    assert abs(mg.centre_error_cm(tree, (0.16, 0.07), 1.0) - 3.0) < 1e-6
+
+
+def test_a_failed_fit_still_gives_a_centre():
+    record, masks, tree = make(5)
+    tree.masks = masks[:3] + [None] * 4  # too few photos for the circle fit
+    dbh, how, centre = mg.measure_circle(tree, CAM, 0.0)
+    assert how == "fallback" and centre is not None
+    assert mg.centre_error_cm(tree, centre, 0.0) < 1.0  # where the cameras look, here right at the trunk
+
+
 def test_two_stems_are_marked():
     record, _, tree = make(6)
     assert not mg.is_multi_stem(tree)
     tree.centres[150:, 0] += 0.45  # the upper part jumps 45 cm sideways: a second stem
     assert mg.is_multi_stem(tree)
+    assert train_seg.centre_cm(tree, (0.06, 0.04), 0.0) == ""  # its circles mix both stems: no true centre
 
 
 def test_warns_when_the_camera_reading_changes(tmp_path, capsys):
@@ -116,6 +140,8 @@ def test_whole_script_goes_on_past_bad_masks(tmp_path):
     assert summary["top_of_photo_points"] == {"left": 3}
     assert summary["dbh_from_masks"]["mae_cm"] < 0.5
     assert 0.98 < summary["width_ratio"]["median"] < 1.02
+    assert summary["centre_from_masks"]["trees"] == 2 and summary["centre_from_masks"]["median_cm"] < 1.0
+    assert summary["centre_where_cameras_look"]["trees"] == 2  # compared on the same trees
     rows = (out / "mask_geometry.csv").read_text().splitlines()
     assert len(rows) == 4 and "only 0 photos" in rows[3]
     assert ",6,1," in rows[2]  # tree_1: 6 photos with a mask, 1 without

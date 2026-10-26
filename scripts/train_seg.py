@@ -8,7 +8,9 @@ Before the test, two choices are made on the training and validation trees only:
 4 times with the photo flipped (and averaging) helps on the validation trees, and what DBH to count when the
 geometry fails (the typical DBH of the training trees where it fails: almost all stems of about 1 cm).
 Then the test trees are measured once, next to the same geometry on Orb's own masks (the best the masks can
-give) and guessing the average. Small results are also copied to ~/rei504m_results.
+give) and guessing the average. The geometry finds the whole circle at breast height, so the distance of its
+centre from the true centre is reported too (next to the point where the cameras look, without masks).
+Small results are also copied to ~/rei504m_results.
 
 Example on DEEP, always through sbatch (scripts/deep_train_seg.sbatch):
   python scripts/train_seg.py --pack $GROUP_DIR/processed/orb_oct21_640 --runs $GROUP_DIR/runs --seed 0
@@ -35,7 +37,7 @@ from torch.utils.data import DataLoader, Dataset
 from check_projection import Tree, load_mask
 from data.orb import TarIndex
 from evaluate import breakdown, print_table
-from mask_geometry import ORB_CAMERA, measure_dbh
+from mask_geometry import ORB_CAMERA, centre_error_cm, distance_stats, is_multi_stem, measure_circle, start_point
 from seg_model import TrunkSegNet
 
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)  # ImageNet colour mean
@@ -140,33 +142,53 @@ class Measurer:
         tree = Tree(t["n"], record)
         tree.masks = [m if m.any() else None for m in masks]
         height = record["GroundLevel"] + 1.3  # breast height
-        dbh, how = self.dbh(tree, height)
+        dbh, how, centre = self.dbh(tree, height)
         row = {"tree_id": t["name"], "species": t["species"], "split": t["split"], "multi_stem": t["multi_stem"],
                "true_dbh_cm": round(t["dbh_cm"], 3), "pred_dbh_cm": round(dbh, 3),
                "error_cm": round(dbh - t["dbh_cm"], 3), "method": how,
-               "mask_iou": round(float(np.mean(ious)), 4) if ious else ""}
+               "centre_error_cm": centre_cm(tree, centre, height),
+               "mask_iou": round(float(np.mean(ious)), 4) if ious else "",
+               # where the cameras look, without any mask: what the centre from the masks must beat
+               "aim_centre_error_cm": centre_cm(tree, aim(tree, height), height)}
         if self.tar_index is not None:  # the same geometry on Orb's own masks: the best the masks can give
             tree.masks = [load_mask(self.tar_index.read(v["TrunkMask"]), v, strict=False)
                           if self.tar_index.has(v["TrunkMask"]) else None for v in tree.views]
-            ref, ref_how = self.dbh(tree, height)  # counted the same way as the model, guesses included
+            ref, ref_how, ref_centre = self.dbh(tree, height)  # counted the same way as the model, guesses included
             row.update(orb_mask_dbh_cm=round(ref, 3), orb_mask_error_cm=round(ref - t["dbh_cm"], 3),
-                       orb_mask_method=ref_how)
+                       orb_mask_method=ref_how, orb_mask_centre_error_cm=centre_cm(tree, ref_centre, height))
         return row
 
     def dbh(self, tree, height):
-        """DBH in cm and how it was found. A tree whose geometry fails or breaks counts fail_cm (if set) or the
-        average training DBH, so no tree is left out."""
+        """DBH in cm, how it was found, and the trunk centre (x, z) at breast height. A tree whose geometry fails
+        or breaks counts fail_cm (if set) or the average training DBH, so no tree is left out; its centre is then
+        where the cameras look (None if the geometry broke)."""
         try:
-            dbh, how = measure_dbh(tree, ORB_CAMERA, height)
+            dbh, how, centre = measure_circle(tree, ORB_CAMERA, height)
         except Exception as e:  # one strange tree must not stop the run
             print(f"  geometry error on tree_{tree.number}: {e!r}", flush=True)
-            dbh, how = None, ""
+            dbh, how, centre = None, "", None
         fail = self.fail_cm if self.fail_cm is not None else self.guess_cm
-        return (dbh, how) if dbh is not None else (fail, "guess")
+        return (dbh, how, centre) if dbh is not None else (fail, "guess", centre)
 
     def trees(self, model, trees):
         model.eval()
         return [self.tree(model, t) for t in trees]
+
+
+def aim(tree, height):
+    """Where the cameras look on the ground plane (x, z), or None if that cannot be worked out."""
+    try:
+        return start_point(tree, ORB_CAMERA, height)[[0, 2]]
+    except Exception:
+        return None
+
+
+def centre_cm(tree, centre, height):
+    """How far a centre is from the true trunk centre at breast height, in cm ('' when there is no centre, and
+    for two-stem trees, whose circles in Trees.json mix both stems)."""
+    if centre is None or is_multi_stem(tree):
+        return ""
+    return round(centre_error_cm(tree, centre, height), 3)
 
 
 def stats(errors):
@@ -312,7 +334,8 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
     one = [r for r in test if not r["multi_stem"]]
     two = [r for r in test if r["multi_stem"]]
     fields = ["tree_id", "species", "split", "multi_stem", "true_dbh_cm", "pred_dbh_cm", "error_cm", "method",
-              "mask_iou", "orb_mask_dbh_cm", "orb_mask_error_cm", "orb_mask_method"]
+              "centre_error_cm", "mask_iou", "orb_mask_dbh_cm", "orb_mask_error_cm", "orb_mask_method",
+              "orb_mask_centre_error_cm", "aim_centre_error_cm"]
     with open(os.path.join(run_dir, "predictions_test.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
@@ -321,6 +344,8 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
     with open(os.path.join(run_dir, "breakdown_test.json"), "w") as f:
         json.dump(parts, f, indent=1)
     ious = [r["mask_iou"] for r in one if r["mask_iou"] != ""]
+    centred = [r for r in one if r["centre_error_cm"] != "" and r["aim_centre_error_cm"] != ""]
+    fitted = [r for r in centred if r["method"] == "fit"]
     summary = {
         **trained,
         "flips": measure.flips, "val_plain": plain, "val_flips": flipped,
@@ -332,6 +357,14 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
         "test_orb_masks_methods": {m: sum(r.get("orb_mask_method") == m for r in one) for m in ("fit", "fallback", "guess")},
         "test_guess_average": {"guess_dbh_cm": guess_cm, **stats([guess_cm - r["true_dbh_cm"] for r in one])},
         "test_two_stem": stats([r["error_cm"] for r in two]),
+        # the whole circle at breast height, not only its diameter: how far its centre is from the true one.
+        # Every tree gets a centre (where the circle fit fails, the point where the cameras look), and the
+        # circle fit alone is compared with that point on the same trees, so it shows what the masks add.
+        "test_centre": distance_stats([r["centre_error_cm"] for r in centred]),
+        "test_centre_fit": distance_stats([r["centre_error_cm"] for r in fitted]),
+        "test_centre_where_cameras_look": distance_stats([r["aim_centre_error_cm"] for r in fitted]),
+        "test_orb_masks_centre": distance_stats([r["orb_mask_centre_error_cm"] for r in one
+                                                 if r.get("orb_mask_centre_error_cm", "") != ""]),
     }
     if history is not None:
         with open(os.path.join(run_dir, "history.json"), "w") as f:
@@ -350,6 +383,14 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
                   f"Measured by: {summary['test_orb_masks_methods']}", flush=True)
         print(f"GUESS AVERAGE ({gs['guess_dbh_cm']:.1f} cm): MAE {gs['mae_cm']:.2f} cm, "
               f"within 3 cm {gs['within_3cm_pct']:.0f}%", flush=True)
+        for name, c in (("TRUNK CENTRE at breast height, model's masks", summary["test_centre"]),
+                        ("  same on Orb's masks", summary["test_orb_masks_centre"]),
+                        ("  model's masks, circle fit only", summary["test_centre_fit"]),
+                        ("  where the cameras look, same trees (no masks)", summary["test_centre_where_cameras_look"])):
+            if c.get("trees"):
+                print(f"{name}: {c['median_cm']:.2f} cm from the true centre (median; mean {c['mean_cm']:.2f}, "
+                      f"90% below {c['p90_cm']:.2f}), within 3 cm {c['within_3cm_pct']:.0f}% ({c['trees']} trees)",
+                      flush=True)
         if ious:
             print(f"Mask IoU on the test photos: {np.mean(ious):.3f}", flush=True)
         print_table("TEST by species", parts["by_species"])
