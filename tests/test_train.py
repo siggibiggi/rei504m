@@ -72,4 +72,16 @@ def test_training_run_saves_results(tmp_path):
     assert math.isfinite(summary["test"]["dbh_mae_cm"])
     assert 0 <= summary["test"]["dbh_within_3cm_pct"] <= 100
     assert summary["radius_weight"] == 0.0
+    assert summary["overlap_weight"] == 0.0
     assert summary["guess_average"]["test"]["trees"] == 1
+
+
+def test_overlap_weight_only_adds_to_the_loss():
+    b = make_dummy_batch(batch_size=2, seed=0)
+    assert train.loss_fn(b["circles"], b, overlap_weight=5.0).item() == 0
+    wrong = b["circles"].clone()
+    wrong[:, 10:, 0] += 5.0
+    plain = train.loss_fn(wrong, b, overlap_weight=0.0).item()
+    assert plain == train.loss_fn(wrong, b).item()
+    assert train.loss_fn(wrong, b, overlap_weight=1.0).item() > plain
+
