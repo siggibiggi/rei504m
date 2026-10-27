@@ -84,6 +84,18 @@ def test_tar_index_reads_files_and_is_saved(tmp_path):
     assert again.files == index.files and again.has("images/tree_3_view_0-TrunkMask.png")
 
 
+def test_tar_without_the_saved_folder(tmp_path):
+    """Orb's later .tar files have no extra Saved/ folder (Jón, 27 October): the dataset folder is found anyway."""
+    for folder in ("dataset_new/", ""):  # one folder, or the files right at the top of the .tar
+        where = tmp_path / (folder.strip("/") or "top")
+        where.mkdir()
+        path, _ = make_orb_tar(where, [3, 7], folder=folder)
+        index = TarIndex(str(path), str(where / "index.json"))
+        assert index.folder == folder and [tree_name(r) for r in index.trees_json()] == ["tree_3", "tree_7"]
+        meta = pack_orb.main(["--tar", str(path), "--out", str(where / "pack"), "--size", "64", "36", "--workers", "0"])
+        assert len(meta["trees"]) == 2
+
+
 def test_split_never_changes_when_trees_are_added():
     first = stable_split([f"tree_{n}" for n in range(1000)])
     more = stable_split([f"tree_{n}" for n in range(3000)])
