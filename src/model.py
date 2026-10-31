@@ -73,7 +73,10 @@ class TreeDBHModel(nn.Module):
         out = self.regressor(features_flat)
         
         # Reshape output into [batch_size, num_circles, 7]
-        return out.view(batch_size, self.num_circles, self.out_features)
+        out = out.view(batch_size, self.num_circles, self.out_features)
+        
+        # Physical constraint: trunk radius (index 6) can never be negative
+        return torch.cat([out[..., :6], out[..., 6:].clamp(min=0.0)], dim=-1)
 
     @staticmethod
     def get_dbh(predicted_circles):
@@ -90,7 +93,7 @@ class TreeDBHModel(nn.Module):
             Tensor of shape [batch_size] containing DBH in metres.
         """
         centers_y = predicted_circles[..., 1]
-        radii = predicted_circles[..., 6]
+        radii = predicted_circles[..., 6].clamp(min=0.0)
         
         # Index of circle closest to breast height (y = 0)
         closest_idx = torch.abs(centers_y).argmin(dim=1)

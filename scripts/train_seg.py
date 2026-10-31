@@ -37,8 +37,16 @@ from torch.utils.data import DataLoader, Dataset
 from check_projection import Tree, load_mask
 from data.orb import TarIndex
 from evaluate import breakdown, print_table
-from mask_geometry import ORB_CAMERA, centre_error_cm, distance_stats, is_multi_stem, measure_circle, start_point
-from seg_model import TrunkSegNet
+from mask_geometry import (
+    ORB_CAMERA,
+    centre_error_cm,
+    distance_stats,
+    is_multi_stem,
+    measure_circle,
+    start_point,
+    tree_strip_boxes,
+)
+from seg_model import ARCHS, TrunkSegNet, strip_box
 
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)  # ImageNet colour mean
 STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
@@ -101,8 +109,8 @@ class PackedViews(Dataset):
     other photos and the cameras.
     """
 
-    def __init__(self, pack, trees, augment=False, strong=False, hints=None):
-        self.pack, self.augment, self.strong, self.hints_path = pack, augment, strong, hints
+    def __init__(self, pack, trees, augment=False, strong=False, hints=None, strip=None):
+        self.pack, self.augment, self.strong, self.hints_path, self.strip = pack, augment, strong, hints, strip
         self.rows = [t["row"] + k for t in trees if t["empty_masks"] == 0 for k in range(7)]
         self.images = self.masks = self.hints = None  # opened in each worker, so the memory maps are not copied
 
@@ -119,6 +127,13 @@ class PackedViews(Dataset):
         x = torch.from_numpy(np.array(self.images[r])).permute(2, 0, 1).float() / 255  # np.array: a writable copy
         y = torch.from_numpy(np.array(self.masks[r])).float()[None] / 255
         h = torch.from_numpy(np.array(self.hints[r])).float()[None] / 255 if self.hints is not None else None
+        if self.strip:
+            _, height_px, width_px = x.shape
+            axis_len = width_px if width_px >= height_px else height_px
+            shift = int(torch.randint(-self.strip // 4, self.strip // 4 + 1, (1,))) if self.augment and self.strip >= 4 else 0
+            r0, r1, c0, c1 = strip_box(height_px, width_px, self.strip, center=axis_len // 2 + shift)
+            x, y = x[:, r0:r1, c0:c1], y[:, r0:r1, c0:c1]
+            h = h[:, r0:r1, c0:c1] if h is not None else None
         if self.augment:
             x, y, *rest = augment(x, y, self.strong, h)
             h = jitter_hint(rest[0]) if h is not None else None
@@ -136,41 +151,61 @@ def loss_fn(logits, y):
 class Measurer:
     """Measures trees: the model's masks for the 7 photos, then the DBH by geometry."""
 
-    def __init__(self, pack, meta, records, device, guess_cm, tar_index=None, hints=None):
+    def __init__(self, pack, meta, records, device, guess_cm, tar_index=None, hints=None, strip=None):
         self.images = np.load(os.path.join(pack, "images.npy"), mmap_mode="r")
         self.masks = np.load(os.path.join(pack, "masks.npy"), mmap_mode="r")
         self.hints = np.load(hints, mmap_mode="r") if hints else None  # the 4th channel, if the model reads one
         self.full = tuple(reversed(meta["full_size"]))  # (height, width) of Orb's photos
         self.records, self.device, self.guess_cm, self.tar_index = records, device, guess_cm, tar_index
+        self.strip = strip   # if set, draw the mask only in a strip of this width around breast height (US22)
         self.flips = False   # draw each mask 4 times with the photo flipped, and average
         self.fail_cm = None  # DBH counted when the geometry fails (None: the average training DBH)
 
     @torch.no_grad()
-    def predict(self, model, row):
+    def predict(self, model, row, boxes=None):
         x = torch.from_numpy(np.array(self.images[row:row + 7])).to(self.device)
         x = (x.permute(0, 3, 1, 2).float() / 255 - MEAN.to(self.device)) / STD.to(self.device)
         if self.hints is not None:
             h = torch.from_numpy(np.array(self.hints[row:row + 7])).to(self.device).float()[:, None] / 255
             x = torch.cat([x, h], 1)  # flipped together with the photo below
+        _, _, height_px, width_px = x.shape
+        if self.strip:
+            if boxes is None:
+                boxes = [strip_box(height_px, width_px, self.strip)] * len(x)
+            x_in = torch.stack([x[k, :, r0:r1, c0:c1] for k, (r0, r1, c0, c1) in enumerate(boxes)])
+        else:
+            x_in = x
         dims = [[], [-1], [-2], [-1, -2]] if self.flips else [[]]
-        prob = 0
+        prob_in = 0
         with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.device.type == "cuda"):
             for d in dims:  # flip the photo, draw the mask, flip the mask back
-                out = model(x.flip(d) if d else x).float()
-                prob = prob + torch.sigmoid(out.flip(d) if d else out)
-        prob = prob / len(dims)  # scale probabilities, not logits: the 50 percent edge does not move
+                out = model(x_in.flip(d) if d else x_in).float()
+                prob_in = prob_in + torch.sigmoid(out.flip(d) if d else out)
+        prob_in = prob_in / len(dims)  # scale probabilities, not logits: the 50 percent edge does not move
+        if self.strip:
+            prob = torch.zeros((len(x), 1, height_px, width_px), dtype=prob_in.dtype, device=prob_in.device)
+            for k, (r0, r1, c0, c1) in enumerate(boxes):
+                prob[k, :, r0:r1, c0:c1] = prob_in[k]
+        else:
+            prob = prob_in
         small = (prob[:, 0] > 0.5).cpu().numpy()
         full = F.interpolate(prob, size=self.full, mode="bilinear", align_corners=False)[:, 0] > 0.5
         return small, list(full.cpu().numpy())
 
     def tree(self, model, t):
         record = self.records[t["n"]]
-        small, masks = self.predict(model, t["row"])
-        target = np.asarray(self.masks[t["row"]:t["row"] + 7]) >= 128
-        ious = [(s & m).sum() / (s | m).sum() for s, m in zip(small, target) if m.any()]
         tree = Tree(t["n"], record)
-        tree.masks = [m if m.any() else None for m in masks]
         height = record["GroundLevel"] + 1.3  # breast height
+        boxes = (tree_strip_boxes(tree, ORB_CAMERA, height, self.images.shape[1:3], self.full, self.strip)
+                 if self.strip else None)
+        small, masks = self.predict(model, t["row"], boxes=boxes)
+        target = np.asarray(self.masks[t["row"]:t["row"] + 7]) >= 128
+        if boxes is not None:
+            ious = [(s[r0:r1, c0:c1] & m[r0:r1, c0:c1]).sum() / (s[r0:r1, c0:c1] | m[r0:r1, c0:c1]).sum()
+                    for s, m, (r0, r1, c0, c1) in zip(small, target, boxes) if m[r0:r1, c0:c1].any()]
+        else:
+            ious = [(s & m).sum() / (s | m).sum() for s, m in zip(small, target) if m.any()]
+        tree.masks = [m if m.any() else None for m in masks]
         dbh, how, centre = self.dbh(tree, height)
         row = {"tree_id": t["name"], "species": t["species"], "split": t["split"], "multi_stem": t["multi_stem"],
                "true_dbh_cm": round(t["dbh_cm"], 3), "pred_dbh_cm": round(dbh, 3),
@@ -251,6 +286,10 @@ def main(argv=None):
                    "photo and where the other photos and the cameras put the trunk")
     p.add_argument("--init", default=None, metavar="RUN_DIR",
                    help="start from the best.pt of this run instead of the ImageNet weights")
+    p.add_argument("--arch", choices=list(ARCHS), default="resnet18",
+                   help="mask model architecture: resnet18 (default) or light (faster phone model, US22)")
+    p.add_argument("--strip", type=int, default=None, metavar="PX",
+                   help="draw the mask only in a strip of PX pixels around breast height (US22)")
     args = p.parse_args(argv)
 
     if not torch.cuda.is_available() and not args.allow_cpu:
@@ -264,7 +303,10 @@ def main(argv=None):
         run_dir = args.eval_only.rstrip("/\\")
         run_name = os.path.basename(run_dir)
     else:
-        run_name = "seg_" + os.environ.get("SLURM_JOB_ID", time.strftime("local_%Y%m%d_%H%M%S")) + f"_seed{args.seed}"
+        tag = "seg" if args.arch == "resnet18" else f"seg_{args.arch}"
+        if args.strip:
+            tag += f"_strip{args.strip}"
+        run_name = f"{tag}_" + os.environ.get("SLURM_JOB_ID", time.strftime("local_%Y%m%d_%H%M%S")) + f"_seed{args.seed}"
         run_dir = os.path.join(args.runs, run_name)
         os.makedirs(run_dir, exist_ok=True)
 
@@ -283,19 +325,24 @@ def main(argv=None):
     if args.hints and np.load(args.hints, mmap_mode="r").shape != np.load(os.path.join(args.pack, "masks.npy"),
                                                                          mmap_mode="r").shape:
         sys.exit(f"{args.hints} does not belong to this pack (one hint per photo, at the size of its masks)")
-    measure = Measurer(args.pack, meta, records, device, guess_cm, hints=args.hints)
+    measure = Measurer(args.pack, meta, records, device, guess_cm, hints=args.hints, strip=args.strip)
     val_trees = [t for t in by_split["val"] if not t["multi_stem"]]
     in_channels = 4 if args.hints else 3
     if args.eval_only:
         state = torch.load(os.path.join(run_dir, "best.pt"), map_location=device)
         if state["stem.0.weight"].shape[1] != in_channels:
             sys.exit("this run reads hints: pass --hints" if in_channels == 3 else "this run reads no hints: leave out --hints")
-        model = TrunkSegNet(pretrained=False, in_channels=in_channels).to(device)
+        arch = "resnet18" if any(k.startswith("enc4.") for k in state) else "light"
+        model = TrunkSegNet(pretrained=False, in_channels=in_channels, arch=arch).to(device)
         model.load_state_dict(state)
         trained = {}
         if os.path.exists(os.path.join(run_dir, "summary.json")):
             with open(os.path.join(run_dir, "summary.json")) as f:
                 trained = {k: v for k, v in json.load(f).items() if not k.startswith("test_")}
+            if args.strip is None and trained.get("strip"):
+                measure.strip = trained["strip"]
+            elif args.strip is not None:
+                trained["strip"] = args.strip
             if trained.get("hints") and os.path.basename(trained["hints"]) != os.path.basename(args.hints or ""):
                 print(f"note: this run was trained with {trained['hints']}, now measured with {args.hints}", flush=True)
             for name in ("summary.json", "predictions_test.csv", "breakdown_test.json"):  # keep the first results
@@ -306,11 +353,12 @@ def main(argv=None):
 
     g = torch.Generator()
     g.manual_seed(args.seed)
-    train_data = PackedViews(args.pack, by_split["train"], augment=True, strong=args.aug == "strong", hints=args.hints)
+    train_data = PackedViews(args.pack, by_split["train"], augment=True, strong=args.aug == "strong",
+                             hints=args.hints, strip=args.strip)
     loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True, generator=g, drop_last=True,
                         num_workers=args.workers, persistent_workers=args.workers > 0,
                         pin_memory=device.type == "cuda")
-    model = TrunkSegNet(pretrained=not (args.no_pretrained or args.init), in_channels=in_channels)
+    model = TrunkSegNet(pretrained=not (args.no_pretrained or args.init), in_channels=in_channels, arch=args.arch)
     if args.init:  # a 3-channel model's weights fit too: the hint channel then starts at zero
         model.load_weights(torch.load(os.path.join(args.init, "best.pt"), map_location="cpu"))
     model = model.to(device)
@@ -321,9 +369,10 @@ def main(argv=None):
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     except (AttributeError, TypeError):  # PyTorch 2.1 on DEEP
         scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
-    print(f"device {device}, {sum(x.numel() for x in model.parameters()) / 1e6:.1f} million numbers, "
+    print(f"device {device}, arch {args.arch}, {sum(x.numel() for x in model.parameters()) / 1e6:.1f} million numbers, "
           f"{len(train_data)} training photos, val {len(val_trees)} trees, test {len(by_split['test'])} trees, "
           f"seed {args.seed}, {args.aug} photo changes"
+          + (f", strip {args.strip} px" if args.strip else "")
           + (f", hints {args.hints}" if args.hints else "") + (f", starting from {args.init}" if args.init else ""),
           flush=True)
 
@@ -354,7 +403,8 @@ def main(argv=None):
             torch.save(model.state_dict(), os.path.join(run_dir, "best.pt"))
 
     model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
-    trained = {"method": "trunk mask model + geometry", "pack": args.pack, "epochs": args.epochs,
+    trained = {"method": "trunk mask model + geometry", "arch": args.arch, "strip": args.strip,
+               "pack": args.pack, "epochs": args.epochs,
                "batch_size": args.batch_size, "lr": args.lr, "seed": args.seed, "aug": args.aug, "best_epoch": best[1],
                "hints": args.hints, "init": args.init,
                "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",

@@ -77,3 +77,20 @@ def test_loss_computation_and_backward():
     assert "loss_dbh" in details
     assert "loss_overlap" in details
     assert "total_loss" in details
+
+
+def test_radius_never_below_zero():
+    """Verifies that predicted trunk radii and derived DBH are never negative."""
+    from metrics import dbh_from_circles
+    batch = make_dummy_batch(batch_size=3, seed=42)
+    model = TreeDBHModel(pretrained=False)
+    with torch.no_grad():
+        model.regressor.bias.fill_(-10.0)
+        out = model(batch["views"], batch["view_mask"])
+    assert (out[..., 6] >= 0.0).all()
+    assert (TreeDBHModel.get_dbh(out) >= 0.0).all()
+
+    raw = batch["circles"].clone()
+    raw[..., 6] = -0.25
+    assert (TreeDBHModel.get_dbh(raw) == 0.0).all()
+    assert (dbh_from_circles(raw) == 0.0).all()
