@@ -3,6 +3,8 @@
 A ResNet18 (pretrained on ImageNet) reads the photo at 5 sizes; a small U-Net decoder joins them back
 up to the photo's size and gives, for every pixel, a score for 'trunk' (a logit; sigmoid = probability).
 The DBH then comes from the masks of the 7 photos by geometry (scripts/mask_geometry.py).
+With in_channels=4 the model also reads a hint: where the other photos and the cameras put the trunk
+(scripts/make_hints.py), so a photo where the trunk is unclear can be corrected by the others.
 About 14.4 million numbers (58 MB, or 29 MB in half precision), small enough for a phone.
 """
 import torch
@@ -18,7 +20,8 @@ def block(c_in, c_out):
 
 
 class TrunkSegNet(nn.Module):
-    def __init__(self, pretrained=True, weights_path=None):
+    def __init__(self, pretrained=True, weights_path=None, in_channels=3):
+        """in_channels=4: the photo plus a hint, where the other photos and the cameras put the trunk."""
         super().__init__()
         enc = models.resnet18(weights=None)
         if weights_path is not None:
@@ -29,6 +32,13 @@ class TrunkSegNet(nn.Module):
             except Exception as e:  # never train silently from random weights
                 raise RuntimeError("could not load the pretrained ResNet18 weights; set TORCH_HOME to the "
                                    "group's torch_cache or download them once on a login node") from e
+        if in_channels != 3:  # extra input channels start at zero, so the model first works as before
+            conv = nn.Conv2d(in_channels, 64, 7, stride=2, padding=3, bias=False)
+            with torch.no_grad():
+                conv.weight.zero_()
+                conv.weight[:, :3] = enc.conv1.weight
+            enc.conv1 = conv
+        self.in_channels = in_channels
         self.stem = nn.Sequential(enc.conv1, enc.bn1, enc.relu)  # 1/2 size, 64 channels
         self.pool = enc.maxpool                                   # 1/4
         self.enc1, self.enc2, self.enc3, self.enc4 = enc.layer1, enc.layer2, enc.layer3, enc.layer4  # 1/4 .. 1/32
@@ -39,12 +49,21 @@ class TrunkSegNet(nn.Module):
         self.dec0 = block(64, 32)
         self.head = nn.Conv2d(32, 1, 1)
 
+    def load_weights(self, state):
+        """Loads saved weights, also those of a model with fewer input channels (the extra ones stay at zero)."""
+        key = "stem.0.weight"
+        if key in state and state[key].shape[1] < self.in_channels:
+            w = torch.zeros_like(self.stem[0].weight)
+            w[:, :state[key].shape[1]] = state[key]
+            state = {**state, key: w}
+        self.load_state_dict(state)
+
     @staticmethod
     def up(x, like):
         return F.interpolate(x, size=like.shape[-2:], mode="bilinear", align_corners=False)
 
     def forward(self, x):
-        """x: [B, 3, H, W] normalised photos -> [B, 1, H, W] trunk logits."""
+        """x: [B, in_channels, H, W] normalised photos (and hints) -> [B, 1, H, W] trunk logits."""
         s = self.stem(x)
         e1 = self.enc1(self.pool(s))
         e2 = self.enc2(e1)

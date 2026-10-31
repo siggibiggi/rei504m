@@ -6,7 +6,9 @@ For every tree, at breast height, in each of the 7 photos:
      (Trees.json has slightly wrong camera positions on purpose, the photos were made with the true ones),
   3. DBH from the masks alone, by geometry: in each photo the two trunk edges at breast height are two
      lines from the camera that just touch the trunk; the one circle that touches all of them is the trunk.
-     No training and no true circles are used for this; the true DBH only scores it.
+     No training and no true circles are used for this; the true DBH only scores it. The fit gives the whole
+     circle at breast height, so its centre is scored too (how far from the true centre, next to the point
+     where the cameras look); Jón suggested on 26 October to learn the 3D circle, not only the diameter.
   4. the same DBH, but with the trunk's true position given. This is only a check: it shows how much of
      the error in 3 comes from the masks and how much from the camera noise, because the 7 photos span
      only about 30 degrees, so distance and thickness are hard to tell apart.
@@ -218,13 +220,86 @@ def fallback_dbh(tree, conv, height):
     return float(np.median(radii)) if radii else None
 
 
-def measure_dbh(tree, conv, height):
-    """DBH in cm from the masks: the circle fit, else the fallback. Returns (dbh_cm or None, 'fit' / 'fallback' / '')."""
+def measure_circle(tree, conv, height):
+    """The trunk circle at `height` from the masks: (dbh_cm or None, 'fit' / 'fallback' / '', centre x, z in m).
+
+    The DBH comes from the circle fit, else the fallback. The centre comes from the circle fit; when the fit
+    fails it is the point where the cameras look (where the fit starts), so every tree gets a centre.
+    """
     fit = dbh_from_masks(tree, conv, height)
     if "failed" not in fit:
-        return 200 * fit["r"], "fit"
+        return 200 * fit["r"], "fit", np.array([fit["cx"], fit["cz"]])
+    aim = start_point(tree, conv, height)[[0, 2]]
     r = fallback_dbh(tree, conv, height)
-    return (200 * r, "fallback") if r is not None else (None, "")
+    return (200 * r, "fallback", aim) if r is not None else (None, "", aim)
+
+
+def measure_dbh(tree, conv, height):
+    """DBH in cm from the masks: the circle fit, else the fallback. Returns (dbh_cm or None, 'fit' / 'fallback' / '')."""
+    dbh, how, _ = measure_circle(tree, conv, height)
+    return dbh, how
+
+
+TRUNK_HEIGHTS = (0.7, 1.0, 1.3, 1.6, 1.9)  # metres above the ground where the 3D trunk is measured
+
+
+def trunk_from_masks(tree, conv, ground, heights=TRUNK_HEIGHTS):
+    """The 3D trunk from the masks and cameras only: a straight trunk that may lean and taper.
+
+    A circle is fitted at each height (as for the DBH); circles whose radius is far from the others are left
+    out, then a line through the rest gives the centre and the radius at any height. With one circle the trunk
+    is upright and even; with none, the fallback radius at breast height around the point where the cameras
+    look. Returns {centre: (x, z) at breast height, lean: (dx, dz) per metre up, r, taper: dr per metre up,
+    circles, how: 'line' / 'one circle' / 'fallback'} or None. The true circles of Trees.json are never used.
+    """
+    breast = ground + 1.3
+    found = []
+    for h in heights:
+        fit = dbh_from_masks(tree, conv, ground + h)
+        if "failed" not in fit:
+            found.append((ground + h, fit["cx"], fit["cz"], fit["r"]))
+    if found:
+        r_mid = float(np.median([f[3] for f in found]))
+        found = [f for f in found if abs(f[3] - r_mid) <= 0.3 * r_mid + 0.01]  # a branch or a wrong edge
+    if len(found) >= 2:
+        f = np.array(found)
+        A = np.stack([np.ones(len(f)), f[:, 0] - breast], axis=1)
+        (x0, dx), (z0, dz), (r0, dr) = (np.linalg.lstsq(A, f[:, k], rcond=None)[0] for k in (1, 2, 3))
+        # circles only 1.2 m apart: keep the lean and the taper within what trunks do, for the drawing far away
+        # (a trunk gets thinner going up, at most a little wider where it meets the roots)
+        dx, dz, dr = np.clip(dx, -0.5, 0.5), np.clip(dz, -0.5, 0.5), np.clip(dr, -0.05, 0.01)
+        return {"centre": (x0, z0), "lean": (dx, dz), "r": r0, "taper": dr, "circles": len(f), "how": "line"}
+    if len(found) == 1:
+        _, x0, z0, r0 = found[0]
+        return {"centre": (x0, z0), "lean": (0.0, 0.0), "r": r0, "taper": 0.0, "circles": 1, "how": "one circle"}
+    r0 = fallback_dbh(tree, conv, breast)
+    if r0 is None:
+        return None
+    aim = start_point(tree, conv, breast)
+    return {"centre": (aim[0], aim[2]), "lean": (0.0, 0.0), "r": r0, "taper": 0.0, "circles": 0, "how": "fallback"}
+
+
+def trunk_circles(trunk, ground, low=-0.5, high=4.0, step=0.1):
+    """Centres, normals and radii of the 3D trunk from trunk_from_masks, every `step` metres between the heights."""
+    breast = ground + 1.3
+    ys = ground + np.arange(low, high + step / 2, step)
+    (x0, z0), (dx, dz) = trunk["centre"], trunk["lean"]
+    centres = np.stack([x0 + dx * (ys - breast), ys, z0 + dz * (ys - breast)], axis=1)
+    axis = np.array([dx, 1.0, dz]) / np.linalg.norm([dx, 1.0, dz])
+    radii = np.clip(trunk["r"] + trunk["taper"] * (ys - breast), 0.002, None)
+    return centres, np.tile(axis, (len(ys), 1)), radii
+
+
+def true_centre(tree, height):
+    """The true trunk centre (x, z) at `height`, between the two nearest circles of Trees.json."""
+    order = np.argsort(tree.centres[:, 1])
+    y = tree.centres[order, 1]
+    return np.array([np.interp(height, y, tree.centres[order, 0]), np.interp(height, y, tree.centres[order, 2])])
+
+
+def centre_error_cm(tree, centre, height):
+    """How far a found centre (x, z) is from the true trunk centre at `height`, in cm on the ground plane."""
+    return float(100 * np.linalg.norm(np.asarray(centre, dtype=float) - true_centre(tree, height)))
 
 
 def measure_views(tree, conv, height):
@@ -276,8 +351,17 @@ def stats(errors):
             "bias_cm": float(e.mean())}
 
 
+def distance_stats(distances):
+    """Numbers for distances (never below 0), such as how far a found trunk centre is from the true one."""
+    d = np.asarray(distances, dtype=float)
+    if not len(d):
+        return {"trees": 0}
+    return {"trees": len(d), "mean_cm": float(d.mean()), "median_cm": float(np.median(d)),
+            "p90_cm": float(np.percentile(d, 90)), "within_3cm_pct": float(100 * (d <= 3).mean())}
+
+
 FIELDS = ["tree_id", "species", "true_dbh_cm", "multi_stem", "views_with_mask", "views_without_mask",
-          "mask_dbh_cm", "error_cm",
+          "mask_dbh_cm", "error_cm", "centre_error_cm", "aim_centre_error_cm",
           "views_used", "views_dropped", "fit_residual_cm", "oracle_dbh_cm", "oracle_error_cm", "width_ratio",
           "shift_cm", "top_of_photo_points", "problem"]
 
@@ -293,10 +377,15 @@ def measure_tree(n, record, tar, index):
            "multi_stem": is_multi_stem(tree), "views_with_mask": sum(m is not None for m in tree.masks),
            "views_without_mask": sum(m is None for m in tree.masks),
            "top_of_photo_points": top_of_photo(tree, ORB_CAMERA, height), "problem": ""}
+    one_stem = not row["multi_stem"]  # a two-stem tree's circles mix both stems, so it has no true centre
+    if one_stem:  # where the cameras look, without any mask: what the centre from the masks must beat
+        row["aim_centre_error_cm"] = round(centre_error_cm(tree, start_point(tree, ORB_CAMERA, height)[[0, 2]], height), 2)
     fit = dbh_from_masks(tree, ORB_CAMERA, height)
     if "failed" not in fit:
         row.update(mask_dbh_cm=round(200 * fit["r"], 2), error_cm=round(200 * fit["r"] - true_cm, 2),
                    views_used=fit["views"], views_dropped=fit["dropped"], fit_residual_cm=round(fit["residual_cm"], 2))
+        if one_stem:
+            row["centre_error_cm"] = round(centre_error_cm(tree, (fit["cx"], fit["cz"]), height), 2)
     else:
         row["problem"] = fit["failed"]
     views = measure_views(tree, ORB_CAMERA, height)
@@ -334,6 +423,9 @@ def summarise(rows, ratios, shifts):
         "dbh_from_masks": stats([r["error_cm"] for r in single]),
         "dbh_from_masks_by_size": {g: stats([r["error_cm"] for r in by_size[g]]) for g in order if g in by_size},
         "dbh_with_true_position": stats(oracle),
+        # the same trees as dbh_from_masks, so the two centres are compared on the same trees
+        "centre_from_masks": distance_stats([r["centre_error_cm"] for r in single]),
+        "centre_where_cameras_look": distance_stats([r["aim_centre_error_cm"] for r in single]),
         "multi_stem_dbh_from_masks": stats([r["error_cm"] for r in multi]),
         "guess_average": {"guess_dbh_cm": guess, **stats([guess - r["true_dbh_cm"] for r in single])},
     }
@@ -364,6 +456,11 @@ def report(s, out):
     for g, x in s["dbh_from_masks_by_size"].items():
         print("  " + line(g, x))
     print(line("Same, but with the true trunk position (check only)", s["dbh_with_true_position"]))
+    for name, x in (("Trunk centre at breast height from the masks", s["centre_from_masks"]),
+                    ("  where the cameras look (no masks, to compare)", s["centre_where_cameras_look"])):
+        if x.get("trees"):
+            print(f"{name}: {x['median_cm']:.2f} cm from the true centre (median; mean {x['mean_cm']:.2f}, "
+                  f"90% below {x['p90_cm']:.2f}), within 3 cm {x['within_3cm_pct']:.0f}% ({x['trees']} trees)")
     print(line("Two-stem trees, from the masks", s["multi_stem_dbh_from_masks"]))
     g = s["guess_average"]
     if g.get("trees"):

@@ -8,7 +8,9 @@ Before the test, two choices are made on the training and validation trees only:
 4 times with the photo flipped (and averaging) helps on the validation trees, and what DBH to count when the
 geometry fails (the typical DBH of the training trees where it fails: almost all stems of about 1 cm).
 Then the test trees are measured once, next to the same geometry on Orb's own masks (the best the masks can
-give) and guessing the average. Small results are also copied to ~/rei504m_results.
+give) and guessing the average. The geometry finds the whole circle at breast height, so the distance of its
+centre from the true centre is reported too (next to the point where the cameras look, without masks).
+Small results are also copied to ~/rei504m_results.
 
 Example on DEEP, always through sbatch (scripts/deep_train_seg.sbatch):
   python scripts/train_seg.py --pack $GROUP_DIR/processed/orb_oct21_640 --runs $GROUP_DIR/runs --seed 0
@@ -35,7 +37,7 @@ from torch.utils.data import DataLoader, Dataset
 from check_projection import Tree, load_mask
 from data.orb import TarIndex
 from evaluate import breakdown, print_table
-from mask_geometry import ORB_CAMERA, measure_dbh
+from mask_geometry import ORB_CAMERA, centre_error_cm, distance_stats, is_multi_stem, measure_circle, start_point
 from seg_model import TrunkSegNet
 
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)  # ImageNet colour mean
@@ -47,12 +49,13 @@ def blur(x, sigma):
     return TF.gaussian_blur(x, [k, k], [sigma, sigma])
 
 
-def augment(x, y, strong=False):
-    """Photo changes that keep the trunk where it is, and flips of photo and mask together.
+def augment(x, y, strong=False, hint=None):
+    """Photo changes that keep the trunk where it is, and flips of photo and mask (and hint) together.
 
     strong=True makes the photos look less like one render style (the model must work on other photos too,
     in the end on a phone): stronger light, colour and contrast changes, and often a blurred background
     with a sharp trunk, like the depth of field in Orb's older renders and in portrait photos.
+    Returns (x, y), or (x, y, hint) when a hint is given.
     """
     if strong:
         c, b = 0.6 + 0.8 * torch.rand(1), 0.5 * torch.rand(1) - 0.25
@@ -69,20 +72,39 @@ def augment(x, y, strong=False):
         x = blur(x, float(0.5 + torch.rand(1))) if strong else \
             F.avg_pool2d(x[None], 3, stride=1, padding=1, count_include_pad=False)[0]
     x = (x + noise * torch.randn_like(x)).clamp(0, 1)  # sensor noise
-    if torch.rand(1) < 0.5:
-        x, y = x.flip(-1), y.flip(-1)
-    if torch.rand(1) < 0.5:
-        x, y = x.flip(-2), y.flip(-2)
-    return x, y
+    for dim in (-1, -2):
+        if torch.rand(1) < 0.5:
+            x, y = x.flip(dim), y.flip(dim)
+            hint = hint.flip(dim) if hint is not None else None
+    return (x, y) if hint is None else (x, y, hint)
+
+
+def jitter_hint(h):
+    """Training only: the hint made less exact (moved, thicker or thinner, sometimes missing). The hints of the
+    training trees come from masks the first model learned on those very trees, so they are better than on
+    new trees; the model must learn to correct the hint from the photo, not to copy it."""
+    if torch.rand(1) < 0.15:
+        return torch.zeros_like(h)
+    dy, dx = (int(v) for v in torch.randint(-6, 7, (2,)))
+    h = torch.roll(h, shifts=(dy, dx), dims=(-2, -1))
+    k = int(torch.randint(0, 3, (1,)))
+    if k:
+        sign = 1 if torch.rand(1) < 0.5 else -1  # +1 thicker, -1 thinner
+        h = sign * F.max_pool2d(sign * h[None], 2 * k + 1, stride=1, padding=k)[0]
+    return h
 
 
 class PackedViews(Dataset):
-    """One item per photo of the given trees (trees with empty masks are left out of training)."""
+    """One item per photo of the given trees (trees with empty masks are left out of training).
 
-    def __init__(self, pack, trees, augment=False, strong=False):
-        self.pack, self.augment, self.strong = pack, augment, strong
+    With hints (scripts/make_hints.py), each photo gets a 4th channel: where the trunk is according to the
+    other photos and the cameras.
+    """
+
+    def __init__(self, pack, trees, augment=False, strong=False, hints=None):
+        self.pack, self.augment, self.strong, self.hints_path = pack, augment, strong, hints
         self.rows = [t["row"] + k for t in trees if t["empty_masks"] == 0 for k in range(7)]
-        self.images = self.masks = None  # opened in each worker, so the memory maps are not copied
+        self.images = self.masks = self.hints = None  # opened in each worker, so the memory maps are not copied
 
     def __len__(self):
         return len(self.rows)
@@ -91,12 +113,17 @@ class PackedViews(Dataset):
         if self.images is None:
             self.images = np.load(os.path.join(self.pack, "images.npy"), mmap_mode="r")
             self.masks = np.load(os.path.join(self.pack, "masks.npy"), mmap_mode="r")
+            if self.hints_path:
+                self.hints = np.load(self.hints_path, mmap_mode="r")
         r = self.rows[i]
         x = torch.from_numpy(np.array(self.images[r])).permute(2, 0, 1).float() / 255  # np.array: a writable copy
         y = torch.from_numpy(np.array(self.masks[r])).float()[None] / 255
+        h = torch.from_numpy(np.array(self.hints[r])).float()[None] / 255 if self.hints is not None else None
         if self.augment:
-            x, y = augment(x, y, self.strong)
-        return (x - MEAN) / STD, y
+            x, y, *rest = augment(x, y, self.strong, h)
+            h = jitter_hint(rest[0]) if h is not None else None
+        x = (x - MEAN) / STD
+        return (torch.cat([x, h]) if h is not None else x), y
 
 
 def loss_fn(logits, y):
@@ -109,9 +136,10 @@ def loss_fn(logits, y):
 class Measurer:
     """Measures trees: the model's masks for the 7 photos, then the DBH by geometry."""
 
-    def __init__(self, pack, meta, records, device, guess_cm, tar_index=None):
+    def __init__(self, pack, meta, records, device, guess_cm, tar_index=None, hints=None):
         self.images = np.load(os.path.join(pack, "images.npy"), mmap_mode="r")
         self.masks = np.load(os.path.join(pack, "masks.npy"), mmap_mode="r")
+        self.hints = np.load(hints, mmap_mode="r") if hints else None  # the 4th channel, if the model reads one
         self.full = tuple(reversed(meta["full_size"]))  # (height, width) of Orb's photos
         self.records, self.device, self.guess_cm, self.tar_index = records, device, guess_cm, tar_index
         self.flips = False   # draw each mask 4 times with the photo flipped, and average
@@ -121,6 +149,9 @@ class Measurer:
     def predict(self, model, row):
         x = torch.from_numpy(np.array(self.images[row:row + 7])).to(self.device)
         x = (x.permute(0, 3, 1, 2).float() / 255 - MEAN.to(self.device)) / STD.to(self.device)
+        if self.hints is not None:
+            h = torch.from_numpy(np.array(self.hints[row:row + 7])).to(self.device).float()[:, None] / 255
+            x = torch.cat([x, h], 1)  # flipped together with the photo below
         dims = [[], [-1], [-2], [-1, -2]] if self.flips else [[]]
         prob = 0
         with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.device.type == "cuda"):
@@ -140,33 +171,53 @@ class Measurer:
         tree = Tree(t["n"], record)
         tree.masks = [m if m.any() else None for m in masks]
         height = record["GroundLevel"] + 1.3  # breast height
-        dbh, how = self.dbh(tree, height)
+        dbh, how, centre = self.dbh(tree, height)
         row = {"tree_id": t["name"], "species": t["species"], "split": t["split"], "multi_stem": t["multi_stem"],
                "true_dbh_cm": round(t["dbh_cm"], 3), "pred_dbh_cm": round(dbh, 3),
                "error_cm": round(dbh - t["dbh_cm"], 3), "method": how,
-               "mask_iou": round(float(np.mean(ious)), 4) if ious else ""}
+               "centre_error_cm": centre_cm(tree, centre, height),
+               "mask_iou": round(float(np.mean(ious)), 4) if ious else "",
+               # where the cameras look, without any mask: what the centre from the masks must beat
+               "aim_centre_error_cm": centre_cm(tree, aim(tree, height), height)}
         if self.tar_index is not None:  # the same geometry on Orb's own masks: the best the masks can give
             tree.masks = [load_mask(self.tar_index.read(v["TrunkMask"]), v, strict=False)
                           if self.tar_index.has(v["TrunkMask"]) else None for v in tree.views]
-            ref, ref_how = self.dbh(tree, height)  # counted the same way as the model, guesses included
+            ref, ref_how, ref_centre = self.dbh(tree, height)  # counted the same way as the model, guesses included
             row.update(orb_mask_dbh_cm=round(ref, 3), orb_mask_error_cm=round(ref - t["dbh_cm"], 3),
-                       orb_mask_method=ref_how)
+                       orb_mask_method=ref_how, orb_mask_centre_error_cm=centre_cm(tree, ref_centre, height))
         return row
 
     def dbh(self, tree, height):
-        """DBH in cm and how it was found. A tree whose geometry fails or breaks counts fail_cm (if set) or the
-        average training DBH, so no tree is left out."""
+        """DBH in cm, how it was found, and the trunk centre (x, z) at breast height. A tree whose geometry fails
+        or breaks counts fail_cm (if set) or the average training DBH, so no tree is left out; its centre is then
+        where the cameras look (None if the geometry broke)."""
         try:
-            dbh, how = measure_dbh(tree, ORB_CAMERA, height)
+            dbh, how, centre = measure_circle(tree, ORB_CAMERA, height)
         except Exception as e:  # one strange tree must not stop the run
             print(f"  geometry error on tree_{tree.number}: {e!r}", flush=True)
-            dbh, how = None, ""
+            dbh, how, centre = None, "", None
         fail = self.fail_cm if self.fail_cm is not None else self.guess_cm
-        return (dbh, how) if dbh is not None else (fail, "guess")
+        return (dbh, how, centre) if dbh is not None else (fail, "guess", centre)
 
     def trees(self, model, trees):
         model.eval()
         return [self.tree(model, t) for t in trees]
+
+
+def aim(tree, height):
+    """Where the cameras look on the ground plane (x, z), or None if that cannot be worked out."""
+    try:
+        return start_point(tree, ORB_CAMERA, height)[[0, 2]]
+    except Exception:
+        return None
+
+
+def centre_cm(tree, centre, height):
+    """How far a centre is from the true trunk centre at breast height, in cm ('' when there is no centre, and
+    for two-stem trees, whose circles in Trees.json mix both stems)."""
+    if centre is None or is_multi_stem(tree):
+        return ""
+    return round(centre_error_cm(tree, centre, height), 3)
 
 
 def stats(errors):
@@ -196,6 +247,10 @@ def main(argv=None):
     p.add_argument("--allow-cpu", action="store_true", help="only for small local tests")
     p.add_argument("--eval-only", default=None, metavar="RUN_DIR",
                    help="no training: measure the best.pt of this run again with the choices above")
+    p.add_argument("--hints", default=None, help="hints.npy from scripts/make_hints.py: the model then reads the "
+                   "photo and where the other photos and the cameras put the trunk")
+    p.add_argument("--init", default=None, metavar="RUN_DIR",
+                   help="start from the best.pt of this run instead of the ImageNet weights")
     args = p.parse_args(argv)
 
     if not torch.cuda.is_available() and not args.allow_cpu:
@@ -225,15 +280,24 @@ def main(argv=None):
             tar_index = TarIndex(meta["tar"], os.path.join(args.pack, "tar_index.json"))
         else:
             print(f"note: {meta['tar']} not found, so no comparison with Orb's own masks", flush=True)
-    measure = Measurer(args.pack, meta, records, device, guess_cm)
+    if args.hints and np.load(args.hints, mmap_mode="r").shape != np.load(os.path.join(args.pack, "masks.npy"),
+                                                                         mmap_mode="r").shape:
+        sys.exit(f"{args.hints} does not belong to this pack (one hint per photo, at the size of its masks)")
+    measure = Measurer(args.pack, meta, records, device, guess_cm, hints=args.hints)
     val_trees = [t for t in by_split["val"] if not t["multi_stem"]]
+    in_channels = 4 if args.hints else 3
     if args.eval_only:
-        model = TrunkSegNet(pretrained=False).to(device)
-        model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
+        state = torch.load(os.path.join(run_dir, "best.pt"), map_location=device)
+        if state["stem.0.weight"].shape[1] != in_channels:
+            sys.exit("this run reads hints: pass --hints" if in_channels == 3 else "this run reads no hints: leave out --hints")
+        model = TrunkSegNet(pretrained=False, in_channels=in_channels).to(device)
+        model.load_state_dict(state)
         trained = {}
         if os.path.exists(os.path.join(run_dir, "summary.json")):
             with open(os.path.join(run_dir, "summary.json")) as f:
                 trained = {k: v for k, v in json.load(f).items() if not k.startswith("test_")}
+            if trained.get("hints") and os.path.basename(trained["hints"]) != os.path.basename(args.hints or ""):
+                print(f"note: this run was trained with {trained['hints']}, now measured with {args.hints}", flush=True)
             for name in ("summary.json", "predictions_test.csv", "breakdown_test.json"):  # keep the first results
                 first = os.path.join(run_dir, name.replace(".", "_first.", 1))
                 if os.path.exists(os.path.join(run_dir, name)) and not os.path.exists(first):
@@ -242,11 +306,14 @@ def main(argv=None):
 
     g = torch.Generator()
     g.manual_seed(args.seed)
-    train_data = PackedViews(args.pack, by_split["train"], augment=True, strong=args.aug == "strong")
+    train_data = PackedViews(args.pack, by_split["train"], augment=True, strong=args.aug == "strong", hints=args.hints)
     loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True, generator=g, drop_last=True,
                         num_workers=args.workers, persistent_workers=args.workers > 0,
                         pin_memory=device.type == "cuda")
-    model = TrunkSegNet(pretrained=not args.no_pretrained).to(device)
+    model = TrunkSegNet(pretrained=not (args.no_pretrained or args.init), in_channels=in_channels)
+    if args.init:  # a 3-channel model's weights fit too: the hint channel then starts at zero
+        model.load_weights(torch.load(os.path.join(args.init, "best.pt"), map_location="cpu"))
+    model = model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)  # the learning rate falls over time
     use_amp = device.type == "cuda"
@@ -256,7 +323,9 @@ def main(argv=None):
         scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
     print(f"device {device}, {sum(x.numel() for x in model.parameters()) / 1e6:.1f} million numbers, "
           f"{len(train_data)} training photos, val {len(val_trees)} trees, test {len(by_split['test'])} trees, "
-          f"seed {args.seed}, {args.aug} photo changes", flush=True)
+          f"seed {args.seed}, {args.aug} photo changes"
+          + (f", hints {args.hints}" if args.hints else "") + (f", starting from {args.init}" if args.init else ""),
+          flush=True)
 
     history, best, start = [], (float("inf"), 0), time.time()
     for epoch in range(1, args.epochs + 1):
@@ -287,6 +356,7 @@ def main(argv=None):
     model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
     trained = {"method": "trunk mask model + geometry", "pack": args.pack, "epochs": args.epochs,
                "batch_size": args.batch_size, "lr": args.lr, "seed": args.seed, "aug": args.aug, "best_epoch": best[1],
+               "hints": args.hints, "init": args.init,
                "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
                "seconds": round(time.time() - start, 1), "numbers": sum(x.numel() for x in model.parameters())}
     return finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_dir, run_name, trained, history)
@@ -312,7 +382,8 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
     one = [r for r in test if not r["multi_stem"]]
     two = [r for r in test if r["multi_stem"]]
     fields = ["tree_id", "species", "split", "multi_stem", "true_dbh_cm", "pred_dbh_cm", "error_cm", "method",
-              "mask_iou", "orb_mask_dbh_cm", "orb_mask_error_cm", "orb_mask_method"]
+              "centre_error_cm", "mask_iou", "orb_mask_dbh_cm", "orb_mask_error_cm", "orb_mask_method",
+              "orb_mask_centre_error_cm", "aim_centre_error_cm"]
     with open(os.path.join(run_dir, "predictions_test.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
@@ -321,6 +392,8 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
     with open(os.path.join(run_dir, "breakdown_test.json"), "w") as f:
         json.dump(parts, f, indent=1)
     ious = [r["mask_iou"] for r in one if r["mask_iou"] != ""]
+    centred = [r for r in one if r["centre_error_cm"] != "" and r["aim_centre_error_cm"] != ""]
+    fitted = [r for r in centred if r["method"] == "fit"]
     summary = {
         **trained,
         "flips": measure.flips, "val_plain": plain, "val_flips": flipped,
@@ -332,6 +405,14 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
         "test_orb_masks_methods": {m: sum(r.get("orb_mask_method") == m for r in one) for m in ("fit", "fallback", "guess")},
         "test_guess_average": {"guess_dbh_cm": guess_cm, **stats([guess_cm - r["true_dbh_cm"] for r in one])},
         "test_two_stem": stats([r["error_cm"] for r in two]),
+        # the whole circle at breast height, not only its diameter: how far its centre is from the true one.
+        # Every tree gets a centre (where the circle fit fails, the point where the cameras look), and the
+        # circle fit alone is compared with that point on the same trees, so it shows what the masks add.
+        "test_centre": distance_stats([r["centre_error_cm"] for r in centred]),
+        "test_centre_fit": distance_stats([r["centre_error_cm"] for r in fitted]),
+        "test_centre_where_cameras_look": distance_stats([r["aim_centre_error_cm"] for r in fitted]),
+        "test_orb_masks_centre": distance_stats([r["orb_mask_centre_error_cm"] for r in one
+                                                 if r.get("orb_mask_centre_error_cm", "") != ""]),
     }
     if history is not None:
         with open(os.path.join(run_dir, "history.json"), "w") as f:
@@ -350,6 +431,14 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
                   f"Measured by: {summary['test_orb_masks_methods']}", flush=True)
         print(f"GUESS AVERAGE ({gs['guess_dbh_cm']:.1f} cm): MAE {gs['mae_cm']:.2f} cm, "
               f"within 3 cm {gs['within_3cm_pct']:.0f}%", flush=True)
+        for name, c in (("TRUNK CENTRE at breast height, model's masks", summary["test_centre"]),
+                        ("  same on Orb's masks", summary["test_orb_masks_centre"]),
+                        ("  model's masks, circle fit only", summary["test_centre_fit"]),
+                        ("  where the cameras look, same trees (no masks)", summary["test_centre_where_cameras_look"])):
+            if c.get("trees"):
+                print(f"{name}: {c['median_cm']:.2f} cm from the true centre (median; mean {c['mean_cm']:.2f}, "
+                      f"90% below {c['p90_cm']:.2f}), within 3 cm {c['within_3cm_pct']:.0f}% ({c['trees']} trees)",
+                      flush=True)
         if ious:
             print(f"Mask IoU on the test photos: {np.mean(ious):.3f}", flush=True)
         print_table("TEST by species", parts["by_species"])

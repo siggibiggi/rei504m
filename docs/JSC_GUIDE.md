@@ -352,3 +352,26 @@ next to `SPRINT 2 MODEL ON THE SAME TREES`.
 `<Trees.json>` is the file taken out of the `.tar` once:
 `mkdir -p $GROUP_DIR/raw/orb_oct21 && tar -xf /p/project1/training2654/orb/dataset_oct21.tar -C $GROUP_DIR/raw/orb_oct21 Saved/dataset_oct21/Trees.json`,
 then `$GROUP_DIR/raw/orb_oct21/Saved/dataset_oct21/Trees.json`.
+
+## 9. On JURECA instead of DEEP (since 27 October 2026)
+
+DEEP's software stage (`Stages/2024`) stopped working on 27 October. Orb's datasets are on JURECA too, so the
+same pipeline runs there with the `jureca_*.sbatch` files: project `training2654`, partition `dc-gpu` (A100
+GPUs), `Stages/2026`. Work in a terminal on a JURECA **login node** (Jupyter-JSC with partition LoginNode, or
+SSH): the GPU nodes have no internet, so `git pull` and the weights download only work on a login node.
+
+```bash
+cd ~/rei504m
+git pull
+module load Stages/2026 GCCcore/.14.3.0 PyTorch/2.9.1 torchvision/0.24.1
+export GROUP_DIR=$(grep -m1 '^GROUP_DIR=' scripts/jureca_train.sbatch | cut -d= -f2)
+export TORCH_HOME=$GROUP_DIR/torch_cache
+ls $TORCH_HOME/hub/checkpoints/   # resnet18-f37072fd.pth; if missing, once:
+# python -c "import torchvision; torchvision.models.resnet18(weights='DEFAULT')"
+TAR=/p/project1/training2654/orb/<file>.tar PACK=<name>_640 sbatch scripts/jureca_pack_orb.sbatch
+PACK=<name>_640 sbatch scripts/jureca_train_seg.sbatch --epochs 10
+```
+
+Orb's later `.tar` files have no extra `Saved/` folder inside; the scripts find `Trees.json` wherever it is.
+The DEEP group folder (`/p/scratch/joaiml/...`) cannot be seen from JURECA, but the DEEP home folder
+(`/p/home/jusers/<user>/deep`) can, so DEEP's job logs stay readable.
