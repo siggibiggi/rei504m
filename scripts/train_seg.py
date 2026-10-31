@@ -1,0 +1,369 @@
+"""Trains the trunk mask model on a packed Orb dataset and measures the DBH it gives (Sprint 3).
+
+Two steps: the model draws the trunk mask in each of a tree's 7 photos, then the DBH comes from the 7
+masks and the cameras by geometry (scripts/mask_geometry.py; if the circle fit fails, its fallback; if
+that fails too, the average training DBH is counted, so no tree is left out). The best epoch is the one
+with the smallest DBH error on the validation trees, because the DBH is what Orb measures.
+Before the test, two choices are made on the training and validation trees only: whether drawing each mask
+4 times with the photo flipped (and averaging) helps on the validation trees, and what DBH to count when the
+geometry fails (the typical DBH of the training trees where it fails: almost all stems of about 1 cm).
+Then the test trees are measured once, next to the same geometry on Orb's own masks (the best the masks can
+give) and guessing the average. Small results are also copied to ~/rei504m_results.
+
+Example on DEEP, always through sbatch (scripts/deep_train_seg.sbatch):
+  python scripts/train_seg.py --pack $GROUP_DIR/processed/orb_oct21_640 --runs $GROUP_DIR/runs --seed 0
+Measure a trained run again (no training; the first results are kept as *_first.*):
+  python scripts/train_seg.py --pack ... --eval-only $GROUP_DIR/runs/seg_911486_seed0
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import random
+import shutil
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import torchvision.transforms.functional as TF
+from torch.utils.data import DataLoader, Dataset
+from check_projection import Tree, load_mask
+from data.orb import TarIndex
+from evaluate import breakdown, print_table
+from mask_geometry import ORB_CAMERA, measure_dbh
+from seg_model import TrunkSegNet
+
+MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)  # ImageNet colour mean
+STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+
+
+def blur(x, sigma):
+    k = 2 * int(3 * sigma) + 1
+    return TF.gaussian_blur(x, [k, k], [sigma, sigma])
+
+
+def augment(x, y, strong=False):
+    """Photo changes that keep the trunk where it is, and flips of photo and mask together.
+
+    strong=True makes the photos look less like one render style (the model must work on other photos too,
+    in the end on a phone): stronger light, colour and contrast changes, and often a blurred background
+    with a sharp trunk, like the depth of field in Orb's older renders and in portrait photos.
+    """
+    if strong:
+        c, b = 0.6 + 0.8 * torch.rand(1), 0.5 * torch.rand(1) - 0.25
+        gain, gamma, noise = 0.8 + 0.4 * torch.rand(3, 1, 1), 0.7 + 0.7 * torch.rand(1), 0.05 * torch.rand(1)
+    else:
+        c, b = 0.75 + 0.5 * torch.rand(1), 0.3 * torch.rand(1) - 0.15
+        gain, gamma, noise = 0.9 + 0.2 * torch.rand(3, 1, 1), torch.ones(1), torch.full((1,), 0.03)
+    if strong and torch.rand(1) < 0.5:  # background out of focus, trunk sharp (y is the share of trunk)
+        x = y * x + (1 - y) * blur(x, float(1 + 4 * torch.rand(1)))
+    mean = x.mean()
+    x = ((x - mean) * c + mean + b) * gain  # contrast, brightness, colour
+    x = x.clamp(0, 1) ** gamma
+    if torch.rand(1) < 0.3:  # the whole photo slightly out of focus
+        x = blur(x, float(0.5 + torch.rand(1))) if strong else \
+            F.avg_pool2d(x[None], 3, stride=1, padding=1, count_include_pad=False)[0]
+    x = (x + noise * torch.randn_like(x)).clamp(0, 1)  # sensor noise
+    if torch.rand(1) < 0.5:
+        x, y = x.flip(-1), y.flip(-1)
+    if torch.rand(1) < 0.5:
+        x, y = x.flip(-2), y.flip(-2)
+    return x, y
+
+
+class PackedViews(Dataset):
+    """One item per photo of the given trees (trees with empty masks are left out of training)."""
+
+    def __init__(self, pack, trees, augment=False, strong=False):
+        self.pack, self.augment, self.strong = pack, augment, strong
+        self.rows = [t["row"] + k for t in trees if t["empty_masks"] == 0 for k in range(7)]
+        self.images = self.masks = None  # opened in each worker, so the memory maps are not copied
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, i):
+        if self.images is None:
+            self.images = np.load(os.path.join(self.pack, "images.npy"), mmap_mode="r")
+            self.masks = np.load(os.path.join(self.pack, "masks.npy"), mmap_mode="r")
+        r = self.rows[i]
+        x = torch.from_numpy(np.array(self.images[r])).permute(2, 0, 1).float() / 255  # np.array: a writable copy
+        y = torch.from_numpy(np.array(self.masks[r])).float()[None] / 255
+        if self.augment:
+            x, y = augment(x, y, self.strong)
+        return (x - MEAN) / STD, y
+
+
+def loss_fn(logits, y):
+    """Pixel by pixel (binary cross-entropy) plus overlap of the whole trunk (Dice)."""
+    p = torch.sigmoid(logits)
+    dice = 1 - (2 * (p * y).sum((1, 2, 3)) + 1) / (p.sum((1, 2, 3)) + y.sum((1, 2, 3)) + 1)
+    return F.binary_cross_entropy_with_logits(logits, y) + dice.mean()
+
+
+class Measurer:
+    """Measures trees: the model's masks for the 7 photos, then the DBH by geometry."""
+
+    def __init__(self, pack, meta, records, device, guess_cm, tar_index=None):
+        self.images = np.load(os.path.join(pack, "images.npy"), mmap_mode="r")
+        self.masks = np.load(os.path.join(pack, "masks.npy"), mmap_mode="r")
+        self.full = tuple(reversed(meta["full_size"]))  # (height, width) of Orb's photos
+        self.records, self.device, self.guess_cm, self.tar_index = records, device, guess_cm, tar_index
+        self.flips = False   # draw each mask 4 times with the photo flipped, and average
+        self.fail_cm = None  # DBH counted when the geometry fails (None: the average training DBH)
+
+    @torch.no_grad()
+    def predict(self, model, row):
+        x = torch.from_numpy(np.array(self.images[row:row + 7])).to(self.device)
+        x = (x.permute(0, 3, 1, 2).float() / 255 - MEAN.to(self.device)) / STD.to(self.device)
+        dims = [[], [-1], [-2], [-1, -2]] if self.flips else [[]]
+        prob = 0
+        with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.device.type == "cuda"):
+            for d in dims:  # flip the photo, draw the mask, flip the mask back
+                out = model(x.flip(d) if d else x).float()
+                prob = prob + torch.sigmoid(out.flip(d) if d else out)
+        prob = prob / len(dims)  # scale probabilities, not logits: the 50 percent edge does not move
+        small = (prob[:, 0] > 0.5).cpu().numpy()
+        full = F.interpolate(prob, size=self.full, mode="bilinear", align_corners=False)[:, 0] > 0.5
+        return small, list(full.cpu().numpy())
+
+    def tree(self, model, t):
+        record = self.records[t["n"]]
+        small, masks = self.predict(model, t["row"])
+        target = np.asarray(self.masks[t["row"]:t["row"] + 7]) >= 128
+        ious = [(s & m).sum() / (s | m).sum() for s, m in zip(small, target) if m.any()]
+        tree = Tree(t["n"], record)
+        tree.masks = [m if m.any() else None for m in masks]
+        height = record["GroundLevel"] + 1.3  # breast height
+        dbh, how = self.dbh(tree, height)
+        row = {"tree_id": t["name"], "species": t["species"], "split": t["split"], "multi_stem": t["multi_stem"],
+               "true_dbh_cm": round(t["dbh_cm"], 3), "pred_dbh_cm": round(dbh, 3),
+               "error_cm": round(dbh - t["dbh_cm"], 3), "method": how,
+               "mask_iou": round(float(np.mean(ious)), 4) if ious else ""}
+        if self.tar_index is not None:  # the same geometry on Orb's own masks: the best the masks can give
+            tree.masks = [load_mask(self.tar_index.read(v["TrunkMask"]), v, strict=False)
+                          if self.tar_index.has(v["TrunkMask"]) else None for v in tree.views]
+            ref, ref_how = self.dbh(tree, height)  # counted the same way as the model, guesses included
+            row.update(orb_mask_dbh_cm=round(ref, 3), orb_mask_error_cm=round(ref - t["dbh_cm"], 3),
+                       orb_mask_method=ref_how)
+        return row
+
+    def dbh(self, tree, height):
+        """DBH in cm and how it was found. A tree whose geometry fails or breaks counts fail_cm (if set) or the
+        average training DBH, so no tree is left out."""
+        try:
+            dbh, how = measure_dbh(tree, ORB_CAMERA, height)
+        except Exception as e:  # one strange tree must not stop the run
+            print(f"  geometry error on tree_{tree.number}: {e!r}", flush=True)
+            dbh, how = None, ""
+        fail = self.fail_cm if self.fail_cm is not None else self.guess_cm
+        return (dbh, how) if dbh is not None else (fail, "guess")
+
+    def trees(self, model, trees):
+        model.eval()
+        return [self.tree(model, t) for t in trees]
+
+
+def stats(errors):
+    e = np.asarray(errors, dtype=float)
+    if not len(e):
+        return {"trees": 0}
+    a = np.abs(e)
+    return {"trees": len(e), "mae_cm": float(a.mean()), "median_abs_cm": float(np.median(a)),
+            "rmse_cm": float(np.sqrt((a ** 2).mean())), "within_3cm_pct": float(100 * (a <= 3).mean()),
+            "bias_cm": float(e.mean())}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--pack", required=True, help="folder made by scripts/pack_orb.py")
+    p.add_argument("--runs", default="runs")
+    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--workers", type=int, default=8, help="CPU cores that load photos in parallel")
+    p.add_argument("--aug", choices=["basic", "strong"], default="basic",
+                   help="photo changes in training: basic, or strong (other light, blurred background)")
+    p.add_argument("--no-pretrained", action="store_true", help="start from random weights (tests only)")
+    p.add_argument("--no-orb-masks", action="store_true", help="skip the comparison with Orb's own masks")
+    p.add_argument("--copy-to", default="~/rei504m_results", help="small results are copied here ('' = no copy)")
+    p.add_argument("--allow-cpu", action="store_true", help="only for small local tests")
+    p.add_argument("--eval-only", default=None, metavar="RUN_DIR",
+                   help="no training: measure the best.pt of this run again with the choices above")
+    args = p.parse_args(argv)
+
+    if not torch.cuda.is_available() and not args.allow_cpu:
+        sys.exit("No GPU found. Submit scripts/deep_train_seg.sbatch instead of running this on a login node.")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cudnn.benchmark = True  # the photo size never changes, so cuDNN may pick its fastest method
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if args.eval_only:
+        run_dir = args.eval_only.rstrip("/\\")
+        run_name = os.path.basename(run_dir)
+    else:
+        run_name = "seg_" + os.environ.get("SLURM_JOB_ID", time.strftime("local_%Y%m%d_%H%M%S")) + f"_seed{args.seed}"
+        run_dir = os.path.join(args.runs, run_name)
+        os.makedirs(run_dir, exist_ok=True)
+
+    with open(os.path.join(args.pack, "meta.json")) as f:
+        meta = json.load(f)
+    with open(os.path.join(args.pack, "trees.json")) as f:
+        records = json.load(f)
+    by_split = {s: [t for t in meta["trees"] if t["split"] == s] for s in ("train", "val", "test")}
+    guess_cm = float(np.mean([t["dbh_cm"] for t in by_split["train"] if not t["multi_stem"]]))
+    tar_index = None
+    if not args.no_orb_masks:
+        if os.path.exists(meta["tar"]):
+            tar_index = TarIndex(meta["tar"], os.path.join(args.pack, "tar_index.json"))
+        else:
+            print(f"note: {meta['tar']} not found, so no comparison with Orb's own masks", flush=True)
+    measure = Measurer(args.pack, meta, records, device, guess_cm)
+    val_trees = [t for t in by_split["val"] if not t["multi_stem"]]
+    if args.eval_only:
+        model = TrunkSegNet(pretrained=False).to(device)
+        model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
+        trained = {}
+        if os.path.exists(os.path.join(run_dir, "summary.json")):
+            with open(os.path.join(run_dir, "summary.json")) as f:
+                trained = {k: v for k, v in json.load(f).items() if not k.startswith("test_")}
+            for name in ("summary.json", "predictions_test.csv", "breakdown_test.json"):  # keep the first results
+                first = os.path.join(run_dir, name.replace(".", "_first.", 1))
+                if os.path.exists(os.path.join(run_dir, name)) and not os.path.exists(first):
+                    shutil.copy(os.path.join(run_dir, name), first)
+        return finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_dir, run_name, trained, None)
+
+    g = torch.Generator()
+    g.manual_seed(args.seed)
+    train_data = PackedViews(args.pack, by_split["train"], augment=True, strong=args.aug == "strong")
+    loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True, generator=g, drop_last=True,
+                        num_workers=args.workers, persistent_workers=args.workers > 0,
+                        pin_memory=device.type == "cuda")
+    model = TrunkSegNet(pretrained=not args.no_pretrained).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)  # the learning rate falls over time
+    use_amp = device.type == "cuda"
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    except (AttributeError, TypeError):  # PyTorch 2.1 on DEEP
+        scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    print(f"device {device}, {sum(x.numel() for x in model.parameters()) / 1e6:.1f} million numbers, "
+          f"{len(train_data)} training photos, val {len(val_trees)} trees, test {len(by_split['test'])} trees, "
+          f"seed {args.seed}, {args.aug} photo changes", flush=True)
+
+    history, best, start = [], (float("inf"), 0), time.time()
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total = 0.0
+        for x, y in loader:
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                loss = loss_fn(model(x).float(), y)
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            total += loss.item()
+        sched.step()
+        rows = measure.trees(model, val_trees)
+        val = stats([r["error_cm"] for r in rows])
+        iou = float(np.mean([r["mask_iou"] for r in rows if r["mask_iou"] != ""])) if rows else 0.0
+        history.append({"epoch": epoch, "train_loss": total / max(len(loader), 1), "val_mask_iou": iou, **val})
+        print(f"epoch {epoch:3d}  loss {history[-1]['train_loss']:.4f}  val mask IoU {iou:.3f}  "
+              f"val DBH error {val.get('mae_cm', float('nan')):.2f} cm  ({time.time() - start:.0f} s so far)", flush=True)
+        mae = val.get("mae_cm", float("nan"))
+        # keep the epoch with the smallest DBH error on the val trees (the first epoch is always saved)
+        if epoch == 1 or (math.isfinite(mae) and mae < best[0]):
+            best = (mae if math.isfinite(mae) else float("inf"), epoch)
+            torch.save(model.state_dict(), os.path.join(run_dir, "best.pt"))
+
+    model.load_state_dict(torch.load(os.path.join(run_dir, "best.pt"), map_location=device))
+    trained = {"method": "trunk mask model + geometry", "pack": args.pack, "epochs": args.epochs,
+               "batch_size": args.batch_size, "lr": args.lr, "seed": args.seed, "aug": args.aug, "best_epoch": best[1],
+               "device": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
+               "seconds": round(time.time() - start, 1), "numbers": sum(x.numel() for x in model.parameters())}
+    return finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_dir, run_name, trained, history)
+
+
+def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_dir, run_name, trained, history):
+    """Choices on train and val trees only, then the test trees once, the files and the report."""
+    measure.tar_index, measure.fail_cm = None, None
+    plain = stats([r["error_cm"] for r in measure.trees(model, val_trees)])
+    measure.flips = True
+    flipped = stats([r["error_cm"] for r in measure.trees(model, val_trees)])
+    measure.flips = flipped.get("mae_cm", float("inf")) < plain.get("mae_cm", float("inf"))
+    print(f"val DBH error: {plain.get('mae_cm', float('nan')):.2f} cm plain, {flipped.get('mae_cm', float('nan')):.2f} cm "
+          f"with 4 flipped masks -> flips {'on' if measure.flips else 'off'}", flush=True)
+    train_one = [t for t in by_split["train"] if not t["multi_stem"]]
+    failed = [r["true_dbh_cm"] for r in measure.trees(model, train_one) if r["method"] == "guess"]
+    measure.fail_cm = float(np.median(failed)) if failed else None
+    print(f"geometry fails on {len(failed)} of {len(train_one)} training trees"
+          + (f" (median DBH {measure.fail_cm:.2f} cm): that DBH is counted when it fails" if failed else ""), flush=True)
+
+    measure.tar_index = tar_index
+    test = measure.trees(model, by_split["test"])
+    one = [r for r in test if not r["multi_stem"]]
+    two = [r for r in test if r["multi_stem"]]
+    fields = ["tree_id", "species", "split", "multi_stem", "true_dbh_cm", "pred_dbh_cm", "error_cm", "method",
+              "mask_iou", "orb_mask_dbh_cm", "orb_mask_error_cm", "orb_mask_method"]
+    with open(os.path.join(run_dir, "predictions_test.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(test)
+    parts = breakdown(one, guess_cm) if one else {}
+    with open(os.path.join(run_dir, "breakdown_test.json"), "w") as f:
+        json.dump(parts, f, indent=1)
+    ious = [r["mask_iou"] for r in one if r["mask_iou"] != ""]
+    summary = {
+        **trained,
+        "flips": measure.flips, "val_plain": plain, "val_flips": flipped,
+        "failure_dbh_cm": measure.fail_cm, "training_trees_failed": len(failed),
+        "test_one_stem": stats([r["error_cm"] for r in one]),
+        "test_methods": {m: sum(r["method"] == m for r in one) for m in ("fit", "fallback", "guess")},
+        "test_mask_iou": float(np.mean(ious)) if ious else None,
+        "test_orb_masks": stats([r["orb_mask_error_cm"] for r in one if "orb_mask_error_cm" in r]),
+        "test_orb_masks_methods": {m: sum(r.get("orb_mask_method") == m for r in one) for m in ("fit", "fallback", "guess")},
+        "test_guess_average": {"guess_dbh_cm": guess_cm, **stats([guess_cm - r["true_dbh_cm"] for r in one])},
+        "test_two_stem": stats([r["error_cm"] for r in two]),
+    }
+    if history is not None:
+        with open(os.path.join(run_dir, "history.json"), "w") as f:
+            json.dump(history, f, indent=1)
+    with open(os.path.join(run_dir, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+
+    t, o, gs = summary["test_one_stem"], summary["test_orb_masks"], summary["test_guess_average"]
+    if t.get("trees"):
+        print(f"\nTEST ({t['trees']} one-stem trees, best epoch {trained.get('best_epoch', '?')}): DBH MAE {t['mae_cm']:.2f} cm "
+              f"(median {t['median_abs_cm']:.2f}), RMSE {t['rmse_cm']:.2f} cm, within 3 cm {t['within_3cm_pct']:.0f}%, "
+              f"bias {t['bias_cm']:+.2f} cm. Measured by: {summary['test_methods']}", flush=True)
+        if o.get("trees"):
+            print(f"SAME GEOMETRY ON ORB'S MASKS (the best the masks can give, {o['trees']} trees): "
+                  f"MAE {o['mae_cm']:.2f} cm, within 3 cm {o['within_3cm_pct']:.0f}%. "
+                  f"Measured by: {summary['test_orb_masks_methods']}", flush=True)
+        print(f"GUESS AVERAGE ({gs['guess_dbh_cm']:.1f} cm): MAE {gs['mae_cm']:.2f} cm, "
+              f"within 3 cm {gs['within_3cm_pct']:.0f}%", flush=True)
+        if ious:
+            print(f"Mask IoU on the test photos: {np.mean(ious):.3f}", flush=True)
+        print_table("TEST by species", parts["by_species"])
+        print_table("TEST by tree size (true DBH)", parts["by_size"])
+    print(f"\nResults in {run_dir}", flush=True)
+    if args.copy_to:  # small files only: scratch is deleted after 90 days and is easier to reach from home
+        dest = os.path.join(os.path.expanduser(args.copy_to), run_name)
+        os.makedirs(dest, exist_ok=True)
+        for name in ("summary.json", "history.json", "predictions_test.csv", "breakdown_test.json"):
+            if os.path.exists(os.path.join(run_dir, name)):
+                shutil.copy(os.path.join(run_dir, name), dest)
+        print(f"Copied the small result files to {dest}", flush=True)
+    return summary
+
+
+if __name__ == "__main__":
+    main()

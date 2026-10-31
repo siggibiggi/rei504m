@@ -9,7 +9,7 @@ import os
 import numpy as np
 import torch
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, get_worker_info
 
 from data.augment import augment_batch
 
@@ -53,11 +53,32 @@ def collate(items):
     return batch
 
 
-def make_loader(data_root, npz_path, split_path, split, batch_size=4, seed=0):
+class AugmentingCollate:
+    """Collate + augmentation for parallel loading: each worker gets its own random numbers."""
+
+    def __init__(self):
+        self.g = None
+
+    def __call__(self, items):
+        if self.g is None:
+            # differs per worker and per epoch, so no two workers repeat the same augmentation
+            seed = torch.initial_seed() if get_worker_info() else 0
+            self.g = torch.Generator().manual_seed(seed % 2**63)
+        return augment_batch(collate(items), generator=self.g)
+
+
+def make_loader(data_root, npz_path, split_path, split, batch_size=4, seed=0, num_workers=0):
+    """num_workers > 0 loads the photos on several CPU cores at once (needed for the big dataset)."""
     dataset = TreeDataset(data_root, npz_path, split_path, split)
     train = split == "train"
     g = torch.Generator()
     g.manual_seed(seed)
+
+    if num_workers > 0:
+        return DataLoader(dataset, batch_size=batch_size, shuffle=train,
+                          generator=g if train else None, num_workers=num_workers,
+                          collate_fn=AugmentingCollate() if train else collate,
+                          persistent_workers=True)
 
     def collate_fn(items):
         batch = collate(items)
