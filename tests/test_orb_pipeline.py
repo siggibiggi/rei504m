@@ -285,3 +285,24 @@ def test_old_model_can_be_measured_on_the_new_data(tmp_path):
                    "--splits", "test", "--out", str(out), "--allow-cpu"])
     assert sorted(os.listdir(out)) == ["breakdown_test.json", "predictions_test.csv"]
     assert not (run / "predictions_test.csv").exists()  # the run's own first results are not touched
+
+
+def test_turned_photos_give_the_same_masks_back(tmp_path):
+    """Landscape trees are measured with each photo turned a quarter (sky to the left) and the mask turned back.
+    With a model that only looks at each pixel (red = trunk), turning must change nothing."""
+    rng = np.random.default_rng(0)
+    imgs = rng.integers(0, 120, (7, 72, 128, 3)).astype(np.uint8)
+    imgs[:, 30:42, 20:110, 0] = 250  # a red trunk, not centred, so a wrong turn back would show
+    np.save(tmp_path / "images.npy", imgs)
+    np.save(tmp_path / "masks.npy", np.zeros((7, 72, 128), np.uint8))
+
+    class RedIsTrunk(torch.nn.Module):
+        def forward(self, x):
+            return (x[:, :1] - 1.0) * 20  # normalised red above about 0.7 -> trunk
+
+    measure = train_seg.Measurer(str(tmp_path), {"full_size": [256, 144]}, [], torch.device("cpu"), 20.0)
+    small, full = measure.predict(RedIsTrunk(), 0)
+    small_t, full_t = measure.predict(RedIsTrunk(), 0, turn=True)
+    assert small.shape == small_t.shape == (7, 72, 128) and full_t[0].shape == (144, 256)
+    assert small[:, 36, 60].all() and not small[:, 5, 5].any()
+    assert (small == small_t).all() and all((a == b).all() for a, b in zip(full, full_t))

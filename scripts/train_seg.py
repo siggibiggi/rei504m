@@ -37,7 +37,7 @@ from torch.utils.data import DataLoader, Dataset
 from check_projection import Tree, load_mask
 from data.orb import TarIndex
 from evaluate import breakdown, print_table
-from mask_geometry import camera_for, centre_error_cm, distance_stats, is_multi_stem, measure_circle, start_point
+from mask_geometry import LANDSCAPE_CAMERA, camera_for, centre_error_cm, distance_stats, is_multi_stem, measure_circle, start_point
 from seg_model import TrunkSegNet
 
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)  # ImageNet colour mean
@@ -144,14 +144,22 @@ class Measurer:
         self.records, self.device, self.guess_cm, self.tar_index = records, device, guess_cm, tar_index
         self.flips = False   # draw each mask 4 times with the photo flipped, and average
         self.fail_cm = None  # DBH counted when the geometry fails (None: the average training DBH)
+        # landscape trees (dataset_5nov): the photos are turned sideways for the mask model, which has only seen
+        # sideways trunks, and the masks turned back (5nov sample, 40 landscape trees: mask IoU 0.465 -> 0.848)
+        self.turn_landscape = True
 
     @torch.no_grad()
-    def predict(self, model, row):
+    def predict(self, model, row, turn=False):
+        """Masks of the 7 photos of one tree: (at the packed size, at Orb's full size). turn=True: each photo is
+        turned a quarter to the left first (sky from the top to the left, like the portrait photos the model
+        learned on) and its mask turned back."""
         x = torch.from_numpy(np.array(self.images[row:row + 7])).to(self.device)
         x = (x.permute(0, 3, 1, 2).float() / 255 - MEAN.to(self.device)) / STD.to(self.device)
         if self.hints is not None:
             h = torch.from_numpy(np.array(self.hints[row:row + 7])).to(self.device).float()[:, None] / 255
             x = torch.cat([x, h], 1)  # flipped together with the photo below
+        if turn:
+            x = torch.rot90(x, 1, dims=(-2, -1))
         dims = [[], [-1], [-2], [-1, -2]] if self.flips else [[]]
         prob = 0
         with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=self.device.type == "cuda"):
@@ -159,13 +167,16 @@ class Measurer:
                 out = model(x.flip(d) if d else x).float()
                 prob = prob + torch.sigmoid(out.flip(d) if d else out)
         prob = prob / len(dims)  # scale probabilities, not logits: the 50 percent edge does not move
+        if turn:
+            prob = torch.rot90(prob, -1, dims=(-2, -1))
         small = (prob[:, 0] > 0.5).cpu().numpy()
         full = F.interpolate(prob, size=self.full, mode="bilinear", align_corners=False)[:, 0] > 0.5
         return small, list(full.cpu().numpy())
 
     def tree(self, model, t):
         record = self.records[t["n"]]
-        small, masks = self.predict(model, t["row"])
+        landscape = camera_for(record) is LANDSCAPE_CAMERA
+        small, masks = self.predict(model, t["row"], turn=self.turn_landscape and landscape)
         target = np.asarray(self.masks[t["row"]:t["row"] + 7]) >= 128
         ious = [(s & m).sum() / (s | m).sum() for s, m in zip(small, target) if m.any()]
         tree = Tree(t["n"], record)
@@ -173,6 +184,7 @@ class Measurer:
         height = record["GroundLevel"] + 1.3  # breast height
         dbh, how, centre = self.dbh(tree, height)
         row = {"tree_id": t["name"], "species": t["species"], "split": t["split"], "multi_stem": t["multi_stem"],
+               "camera": "landscape" if landscape else "portrait",
                "true_dbh_cm": round(t["dbh_cm"], 3), "pred_dbh_cm": round(dbh, 3),
                "error_cm": round(dbh - t["dbh_cm"], 3), "method": how,
                "centre_error_cm": centre_cm(tree, centre, height),
@@ -381,7 +393,7 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
     test = measure.trees(model, by_split["test"])
     one = [r for r in test if not r["multi_stem"]]
     two = [r for r in test if r["multi_stem"]]
-    fields = ["tree_id", "species", "split", "multi_stem", "true_dbh_cm", "pred_dbh_cm", "error_cm", "method",
+    fields = ["tree_id", "species", "split", "multi_stem", "camera", "true_dbh_cm", "pred_dbh_cm", "error_cm", "method",
               "centre_error_cm", "mask_iou", "orb_mask_dbh_cm", "orb_mask_error_cm", "orb_mask_method",
               "orb_mask_centre_error_cm", "aim_centre_error_cm"]
     with open(os.path.join(run_dir, "predictions_test.csv"), "w", newline="") as f:
@@ -399,6 +411,7 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
         "flips": measure.flips, "val_plain": plain, "val_flips": flipped,
         "failure_dbh_cm": measure.fail_cm, "training_trees_failed": len(failed),
         "test_one_stem": stats([r["error_cm"] for r in one]),
+        "test_by_camera": {c: stats([r["error_cm"] for r in one if r["camera"] == c]) for c in ("portrait", "landscape")},
         "test_methods": {m: sum(r["method"] == m for r in one) for m in ("fit", "fallback", "guess")},
         "test_mask_iou": float(np.mean(ious)) if ious else None,
         "test_orb_masks": stats([r["orb_mask_error_cm"] for r in one if "orb_mask_error_cm" in r]),
@@ -425,6 +438,10 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
         print(f"\nTEST ({t['trees']} one-stem trees, best epoch {trained.get('best_epoch', '?')}): DBH MAE {t['mae_cm']:.2f} cm "
               f"(median {t['median_abs_cm']:.2f}), RMSE {t['rmse_cm']:.2f} cm, within 3 cm {t['within_3cm_pct']:.0f}%, "
               f"bias {t['bias_cm']:+.2f} cm. Measured by: {summary['test_methods']}", flush=True)
+        for cam, c in summary["test_by_camera"].items():
+            if c.get("trees") and summary["test_by_camera"]["landscape"].get("trees"):
+                print(f"  {cam} trees ({c['trees']}): MAE {c['mae_cm']:.2f} cm (median {c['median_abs_cm']:.2f}), "
+                      f"within 3 cm {c['within_3cm_pct']:.0f}%", flush=True)
         if o.get("trees"):
             print(f"SAME GEOMETRY ON ORB'S MASKS (the best the masks can give, {o['trees']} trees): "
                   f"MAE {o['mae_cm']:.2f} cm, within 3 cm {o['within_3cm_pct']:.0f}%. "
