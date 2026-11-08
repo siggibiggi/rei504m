@@ -383,6 +383,14 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
     measure.flips = flipped.get("mae_cm", float("inf")) < plain.get("mae_cm", float("inf"))
     print(f"val DBH error: {plain.get('mae_cm', float('nan')):.2f} cm plain, {flipped.get('mae_cm', float('nan')):.2f} cm "
           f"with 4 flipped masks -> flips {'on' if measure.flips else 'off'}", flush=True)
+    if any(camera_for(measure.records[t["n"]]) is LANDSCAPE_CAMERA for t in val_trees):
+        # landscape trees: turn their photos sideways for the mask model, or not? chosen on the val trees too
+        best = min(plain.get("mae_cm", float("inf")), flipped.get("mae_cm", float("inf")))
+        measure.turn_landscape = False
+        upright = stats([r["error_cm"] for r in measure.trees(model, val_trees)])
+        measure.turn_landscape = not upright.get("mae_cm", float("inf")) < best
+        print(f"val DBH error: {best:.2f} cm with landscape photos turned, {upright.get('mae_cm', float('nan')):.2f} cm "
+              f"as they are -> turn {'on' if measure.turn_landscape else 'off'}", flush=True)
     train_one = [t for t in by_split["train"] if not t["multi_stem"]]
     failed = [r["true_dbh_cm"] for r in measure.trees(model, train_one) if r["method"] == "guess"]
     measure.fail_cm = float(np.median(failed)) if failed else None
@@ -408,7 +416,7 @@ def finish(args, model, measure, by_split, val_trees, guess_cm, tar_index, run_d
     fitted = [r for r in centred if r["method"] == "fit"]
     summary = {
         **trained,
-        "flips": measure.flips, "val_plain": plain, "val_flips": flipped,
+        "flips": measure.flips, "val_plain": plain, "val_flips": flipped, "turn_landscape": measure.turn_landscape,
         "failure_dbh_cm": measure.fail_cm, "training_trees_failed": len(failed),
         "test_one_stem": stats([r["error_cm"] for r in one]),
         "test_by_camera": {c: stats([r["error_cm"] for r in one if r["camera"] == c]) for c in ("portrait", "landscape")},

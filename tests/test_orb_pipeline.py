@@ -31,13 +31,13 @@ def photo_with_trunk(mask, rng):
     return Image.fromarray(img)
 
 
-def make_orb_tar(tmp_path, numbers, folder="Saved/dataset_test/", same_shape=False):
+def make_orb_tar(tmp_path, numbers, folder="Saved/dataset_test/", same_shape=False, cam=CAM):
     """A .tar in Orb's layout (Trees.json and images/ inside one folder, files in shuffled order).
 
     Every tree leans a little differently, so each has its own shape; same_shape=True makes them copies.
     """
     rng = np.random.default_rng(0)
-    made = [fake_tree(n, CAM, sideways=True, circles=120, size=SIZE, start=0.4 * i, step=np.radians(5),
+    made = [fake_tree(n, cam, sideways=cam is CAM, circles=120, size=SIZE, start=0.4 * i, step=np.radians(5),
                       lean=(0.03, 0.01) if same_shape else (0.02 + 0.004 * i, 0.01))
             for i, n in enumerate(numbers)]
     files = {"Trees.json": json.dumps({"Elements": [rec for rec, _ in made]}).encode()}
@@ -306,3 +306,15 @@ def test_turned_photos_give_the_same_masks_back(tmp_path):
     assert small.shape == small_t.shape == (7, 72, 128) and full_t[0].shape == (144, 256)
     assert small[:, 36, 60].all() and not small[:, 5, 5].any()
     assert (small == small_t).all() and all((a == b).all() for a, b in zip(full, full_t))
+
+
+def test_landscape_trees_are_measured_and_turning_is_chosen_on_val(tmp_path):
+    numbers = numbers_with_every_split()
+    path, _ = make_orb_tar(tmp_path, numbers, cam=mg.LANDSCAPE_CAMERA)  # upright trunks, landscape cameras
+    pack = tmp_path / "pack"
+    pack_orb.main(["--tar", str(path), "--out", str(pack), "--size", "128", "72", "--workers", "0"])
+    summary = train_seg.main(["--pack", str(pack), "--runs", str(tmp_path / "runs"), "--epochs", "1",
+                              "--batch-size", "4", "--workers", "0", "--allow-cpu", "--no-pretrained", "--copy-to", ""])
+    assert isinstance(summary["turn_landscape"], bool)  # chosen on the val trees
+    assert summary["test_by_camera"]["landscape"]["trees"] == 2 and not summary["test_by_camera"]["portrait"].get("trees")
+    assert summary["test_orb_masks"]["mae_cm"] < 2.0  # the landscape camera reading is used for these trees
