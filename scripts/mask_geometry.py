@@ -38,6 +38,12 @@ X, Y, Z = np.eye(3)
 # In words: an OpenGL camera (looks along its -Z, X right, Y up); the quaternion (W, -Y, -X, Z) is the
 # camera-to-world rotation, which is the same as (W, Y, X, -Z) read as world-to-camera.
 ORB_CAMERA = Convention(((1, 0, 2), (-1, -1, 1)), (-Z, X, -Y))
+# Orb's dataset_5nov (Sprint 4) also has trees photographed in landscape, and their cameras are written another
+# way: ORB_CAMERA stays right for the portrait (sideways) photos, but on landscape photos the quaternion read as
+# written with the sign of x flipped fits (check_projection.py per kind of photo, 3 trees each: portrait IoU 0.973
+# with ORB_CAMERA, landscape IoU 0.942 and 0.941 with this one; DBH from Orb's masks, 60 trees per kind: portrait
+# 0.20 cm, landscape 0.15 and 0.25 cm, see the Sprint 4 evidence). The reading is chosen per tree: camera_for().
+LANDSCAPE_CAMERA = Convention(((0, 1, 2), (-1, 1, 1)), (-Z, X, -Y))
 SIZE_EDGES_CM = (15, 25, 35, 45)  # the same DBH groups as scripts/evaluate.py
 MULTI_STEM_JUMP = 0.3  # metres sideways between neighbouring circles; the same rule as src/create_split.py
 MIN_VIEWS = 4          # fewer photos with a usable mask: no DBH
@@ -62,6 +68,28 @@ def check_camera_reading(path):
     if best and best != ORB_CAMERA.describe():
         print(f"WARNING: check_projection.py found another camera reading:\n  {best}\n"
               f"this script uses:\n  {ORB_CAMERA.describe()}\n", flush=True)
+
+
+def upright_scores(views):
+    """How well each reading turns the cameras upright, 1.0 = perfectly: (portrait, landscape).
+
+    Portrait trees read with ORB_CAMERA have image right pointing straight down in the world; landscape trees read
+    with LANDSCAPE_CAMERA have image down pointing straight down. Read the other way, both score about 0.
+    """
+    portrait = float(np.mean([-(ORB_CAMERA.rotation(v) @ ORB_CAMERA.r)[1] for v in views]))
+    landscape = float(np.mean([-(LANDSCAPE_CAMERA.rotation(v) @ LANDSCAPE_CAMERA.d)[1] for v in views]))
+    return portrait, landscape
+
+
+def camera_for(tree):
+    """The camera reading for one tree: ORB_CAMERA for a portrait tree, LANDSCAPE_CAMERA for a landscape tree.
+
+    `tree` is a Tree or a Trees.json element. All of Orb's datasets before dataset_5nov are portrait, so for them
+    this is always ORB_CAMERA, as before.
+    """
+    views = tree.views if hasattr(tree, "views") else tree["Views"]
+    portrait, landscape = upright_scores(views)
+    return ORB_CAMERA if portrait >= landscape else LANDSCAPE_CAMERA
 
 
 def is_multi_stem(tree):
@@ -372,15 +400,16 @@ def measure_tree(n, record, tar, index):
     files = read_files(tar, index, names, missing_ok=True)
     tree.masks = [load_mask(files[nm], v, strict=False) if nm in files else None for nm, v in zip(names, tree.views)]
     height = record["GroundLevel"] + 1.3  # breast height
+    cam = camera_for(tree)
     true_cm = 100 * record["DBH"]
     row = {"tree_id": f"tree_{n}", "species": record["Species"], "true_dbh_cm": round(true_cm, 2),
            "multi_stem": is_multi_stem(tree), "views_with_mask": sum(m is not None for m in tree.masks),
            "views_without_mask": sum(m is None for m in tree.masks),
-           "top_of_photo_points": top_of_photo(tree, ORB_CAMERA, height), "problem": ""}
+           "top_of_photo_points": top_of_photo(tree, cam, height), "problem": ""}
     one_stem = not row["multi_stem"]  # a two-stem tree's circles mix both stems, so it has no true centre
     if one_stem:  # where the cameras look, without any mask: what the centre from the masks must beat
-        row["aim_centre_error_cm"] = round(centre_error_cm(tree, start_point(tree, ORB_CAMERA, height)[[0, 2]], height), 2)
-    fit = dbh_from_masks(tree, ORB_CAMERA, height)
+        row["aim_centre_error_cm"] = round(centre_error_cm(tree, start_point(tree, cam, height)[[0, 2]], height), 2)
+    fit = dbh_from_masks(tree, cam, height)
     if "failed" not in fit:
         row.update(mask_dbh_cm=round(200 * fit["r"], 2), error_cm=round(200 * fit["r"] - true_cm, 2),
                    views_used=fit["views"], views_dropped=fit["dropped"], fit_residual_cm=round(fit["residual_cm"], 2))
@@ -388,7 +417,7 @@ def measure_tree(n, record, tar, index):
             row["centre_error_cm"] = round(centre_error_cm(tree, (fit["cx"], fit["cz"]), height), 2)
     else:
         row["problem"] = fit["failed"]
-    views = measure_views(tree, ORB_CAMERA, height)
+    views = measure_views(tree, cam, height)
     if views:
         oracle = 200 * float(np.median([v["oracle_r"] for v in views]))
         row.update(oracle_dbh_cm=round(oracle, 2), oracle_error_cm=round(oracle - true_cm, 2),

@@ -37,7 +37,7 @@ from torch.utils.data import DataLoader, Dataset
 from check_projection import Tree, load_mask
 from data.orb import TarIndex
 from evaluate import breakdown, print_table
-from mask_geometry import ORB_CAMERA, centre_error_cm, distance_stats, is_multi_stem, measure_circle, start_point
+from mask_geometry import camera_for, centre_error_cm, distance_stats, is_multi_stem, measure_circle, start_point
 from seg_model import TrunkSegNet
 
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)  # ImageNet colour mean
@@ -192,7 +192,7 @@ class Measurer:
         or breaks counts fail_cm (if set) or the average training DBH, so no tree is left out; its centre is then
         where the cameras look (None if the geometry broke)."""
         try:
-            dbh, how, centre = measure_circle(tree, ORB_CAMERA, height)
+            dbh, how, centre = measure_circle(tree, camera_for(tree), height)
         except Exception as e:  # one strange tree must not stop the run
             print(f"  geometry error on tree_{tree.number}: {e!r}", flush=True)
             dbh, how, centre = None, "", None
@@ -207,7 +207,7 @@ class Measurer:
 def aim(tree, height):
     """Where the cameras look on the ground plane (x, z), or None if that cannot be worked out."""
     try:
-        return start_point(tree, ORB_CAMERA, height)[[0, 2]]
+        return start_point(tree, camera_for(tree), height)[[0, 2]]
     except Exception:
         return None
 

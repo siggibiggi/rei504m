@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import numpy as np
 import torch
 from check_projection import Tree, rings, silhouette
-from mask_geometry import ORB_CAMERA, trunk_circles, trunk_from_masks
+from mask_geometry import camera_for, trunk_circles, trunk_from_masks
 from seg_model import TrunkSegNet
 from train_seg import Measurer
 
@@ -79,7 +79,7 @@ def main(argv=None):
         tree = Tree(t["n"], record)
         tree.masks = [m if m.any() else None for m in full]
         try:
-            drawn, trunk = hint_for_tree(tree, ORB_CAMERA, record["GroundLevel"], (height, width), scale)
+            drawn, trunk = hint_for_tree(tree, camera_for(tree), record["GroundLevel"], (height, width), scale)
             how = trunk["how"] if trunk else "none"
         except Exception as e:  # one strange tree must not stop the run: it gets an empty hint
             print(f"  hint error on {t['name']}: {e!r}", flush=True)

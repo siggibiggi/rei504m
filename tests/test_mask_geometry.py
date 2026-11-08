@@ -157,3 +157,23 @@ def test_whole_script_goes_on_past_bad_masks(tmp_path):
     rows = (out / "mask_geometry.csv").read_text().splitlines()
     assert len(rows) == 4 and "only 0 photos" in rows[3]
     assert ",6,1," in rows[2]  # tree_1: 6 photos with a mask, 1 without
+
+
+def test_camera_for_picks_the_reading_per_tree():
+    portrait, _ = fake_tree(0, mg.ORB_CAMERA, sideways=True)
+    landscape, _ = fake_tree(1, mg.LANDSCAPE_CAMERA, sideways=False)
+    assert mg.camera_for(portrait) is mg.ORB_CAMERA
+    assert mg.camera_for(landscape) is mg.LANDSCAPE_CAMERA
+    p, q = mg.upright_scores(landscape["Views"])
+    assert q > 0.95 and abs(p) < 0.1
+
+
+def test_landscape_tree_measured_with_its_own_reading():
+    record, masks = fake_tree(3, mg.LANDSCAPE_CAMERA, sideways=False, circles=DENSE, size=REAL)
+    tree = as_tree(3, record, masks)
+    cam = mg.camera_for(tree)
+    assert cam is mg.LANDSCAPE_CAMERA
+    fit = mg.dbh_from_masks(tree, cam, 0.0)
+    assert "failed" not in fit and abs(200 * fit["r"] - true_dbh_cm(record)) < 0.5
+    wrong = mg.dbh_from_masks(tree, mg.ORB_CAMERA, 0.0)  # the Sprint 3 reading on a landscape tree
+    assert "failed" in wrong or abs(200 * wrong["r"] - true_dbh_cm(record)) > 2.0
