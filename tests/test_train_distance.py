@@ -55,3 +55,22 @@ def test_two_packs_portrait_only(tmp_path):
     summary = json.load(open(os.path.join(run, "summary.json")))
     assert "synthetic_test_a" in summary and "synthetic_test_b" in summary
     assert os.path.exists(os.path.join(run, "best.pt"))
+
+
+def test_strong_augmentation_keeps_the_photo_size():
+    import random
+    random.seed(1)
+    np.random.seed(1)
+    img = (np.random.rand(336, 448, 3) * 255).astype(np.uint8)
+    for _ in range(20):
+        out = td.messy(img)
+        assert out.shape == img.shape and out.dtype == np.uint8
+
+
+def test_trains_with_strong_augmentation(tmp_path):
+    a = str(tmp_path / "a")
+    write_pack(a, [mg.ORB_CAMERA] * 6)
+    td.main(["--pack", a, "--runs", str(tmp_path / "runs"), "--epochs", "1", "--batch-size", "2",
+             "--workers", "0", "--allow-cpu", "--aug", "strong"])
+    run = os.path.join(tmp_path, "runs", os.listdir(tmp_path / "runs")[0])
+    assert json.load(open(os.path.join(run, "summary.json")))["args"]["aug"] == "strong"

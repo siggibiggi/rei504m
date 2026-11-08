@@ -59,9 +59,12 @@ def test_runs_on_a_fake_real_tree(tmp_path):
     del rec["Views"][2]["CameraLocation"]  # like Haukadalur: the third photo has no pose
     json.dump({"Elements": [rec]}, open(tmp_path / "Trees.json", "w"))
     np.savez_compressed(tmp_path / "masks_seg15751364.npz", **npz)
-    os.makedirs(tmp_path / "run")
-    torch.save(mr.DistNet().state_dict(), tmp_path / "run" / "best.pt")
+    for name in ("run", "run2"):
+        os.makedirs(tmp_path / name)
+        torch.save(mr.DistNet().state_dict(), tmp_path / name / "best.pt")
     mr.main(["--real", str(tmp_path), "--dist-run", str(tmp_path / "run"), "--allow-cpu"])
+    mr.main(["--real", str(tmp_path), "--dist-run", str(tmp_path / "run"), str(tmp_path / "run2"),
+             "--max-width-ratio", "0", "--allow-cpu"])  # two models averaged, no mask check
     rows = list(open(tmp_path / "measure_real.csv"))
     assert len(rows) == 2 and "combined_dbh_cm" in rows[0]
     geo = rows[1].split(",")[3]

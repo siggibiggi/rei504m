@@ -102,9 +102,33 @@ def same_lens(img, mask, scale):
             cv2.resize(mask, size, interpolation=cv2.INTER_LINEAR))
 
 
+def messy(img):
+    """--aug strong: makes a clean render look more like a phone photo (domain randomisation): gamma, sensor
+    noise, sharpening or blur, JPEG compression, sometimes grey. The size of things in the photo never changes,
+    because that is what the distance is read from."""
+    img = img.astype(np.float32) / 255
+    img = img ** random.uniform(0.7, 1.4)
+    if random.random() < 0.5:
+        img = img + np.random.normal(0, random.uniform(0.005, 0.03), img.shape)
+    r = random.random()
+    if r < 0.3:
+        img = cv2.GaussianBlur(img, (0, 0), random.uniform(0.5, 2.0))
+    elif r < 0.5:
+        soft = cv2.GaussianBlur(img, (0, 0), 1.0)
+        img = img + random.uniform(0.3, 1.0) * (img - soft)  # sharpened, like phone processing
+    img = np.clip(img * 255, 0, 255).astype(np.uint8)
+    if random.random() < 0.5:
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, random.randint(40, 95)])
+        img = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+    if random.random() < 0.1:
+        img = np.repeat(img.mean(2, keepdims=True), 3, 2).astype(np.uint8)
+    return img
+
+
 class Photos(torch.utils.data.Dataset):
-    def __init__(self, pack, rows, labels, scales, train):
+    def __init__(self, pack, rows, labels, scales, train, strong=False):
         self.pack, self.rows, self.labels, self.scales, self.train = pack, rows, labels, scales, train
+        self.strong = strong
         self.images = self.masks = None
 
     def __len__(self):
@@ -124,6 +148,8 @@ class Photos(torch.utils.data.Dataset):
             if random.random() < 0.3:
                 img = cv2.GaussianBlur(img, (0, 0), random.uniform(0.5, 1.5))
             img = np.clip(img, 0, 255).astype(np.uint8)
+            if self.strong:
+                img = messy(img)
             if random.random() < 0.5:  # mirror along the trunk (the camera's left and right swap)
                 img, mask = img[::-1], mask[::-1]
         else:
@@ -281,6 +307,8 @@ def main(argv=None):
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--aug", choices=["basic", "strong"], default="basic",
+                   help="strong: also make the renders look like phone photos (noise, JPEG, sharpening, gamma)")
     p.add_argument("--max-trees", type=int, default=None, help="only this many trees per split (tests)")
     p.add_argument("--allow-cpu", action="store_true")
     args = p.parse_args(argv)
@@ -320,7 +348,8 @@ def main(argv=None):
                 scales.append(FX / (float(v["fx"]) * pk["sx"]))
         return rows, np.array(labels), scales
 
-    data = {s: torch.utils.data.ConcatDataset([Photos(pk["pack"], *photos(pk, pk["split"][s]), train=(s == "train"))
+    data = {s: torch.utils.data.ConcatDataset([Photos(pk["pack"], *photos(pk, pk["split"][s]), train=(s == "train"),
+                                                      strong=(args.aug == "strong"))
                                                for pk in packs]) for s in ("train", "val")}
     print({s: len(d) for s, d in data.items()}, "photos", flush=True)
     load = {s: torch.utils.data.DataLoader(d, batch_size=args.batch_size, shuffle=(s == "train"), num_workers=args.workers,

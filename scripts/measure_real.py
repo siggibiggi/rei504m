@@ -159,6 +159,17 @@ def distance_dbh(model, folder, record, masks, dev):
     return float(np.median(use)), rows
 
 
+class Ensemble(torch.nn.Module):
+    """Several distance models: the mean of their log distances (= geometric mean of the distances)."""
+
+    def __init__(self, models):
+        super().__init__()
+        self.models = torch.nn.ModuleList(models)
+
+    def forward(self, x):
+        return torch.stack([m(x) for m in self.models]).mean(0)
+
+
 def combine(geometry, distance):
     if geometry is not None and distance is not None and geometry > 0 and distance > 0:
         return float(np.sqrt(geometry * distance)), "both"
@@ -170,10 +181,15 @@ def combine(geometry, distance):
 
 
 def main(argv=None):
+    global MAX_WIDTH_RATIO
     p = argparse.ArgumentParser()
     p.add_argument("--real", required=True, help="folder with Trees.json, images/ and the masks file")
     p.add_argument("--masks", default="masks_seg15751364.npz", help="trunk masks of the photos (mask model)")
-    p.add_argument("--dist-run", required=True, help="run folder of scripts/train_distance.py")
+    p.add_argument("--dist-run", required=True, nargs="+",
+                   help="run folder(s) of scripts/train_distance.py; several: their distances are averaged "
+                        "(geometric mean)")
+    p.add_argument("--max-width-ratio", type=float, default=MAX_WIDTH_RATIO,
+                   help="mask check threshold; 0 = no mask check (every photo counts)")
     p.add_argument("--allow-cpu", action="store_true")
     args = p.parse_args(argv)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -182,8 +198,13 @@ def main(argv=None):
     folder = os.path.expanduser(args.real)
     records = json.load(open(os.path.join(folder, "Trees.json")))["Elements"]
     masks = dict(np.load(os.path.join(folder, args.masks)))
-    model = DistNet().to(dev)
-    model.load_state_dict(torch.load(os.path.join(args.dist_run, "best.pt"), map_location=dev))
+    MAX_WIDTH_RATIO = args.max_width_ratio if args.max_width_ratio > 0 else float("inf")
+    models = []
+    for run in args.dist_run:
+        m = DistNet().to(dev)
+        m.load_state_dict(torch.load(os.path.join(run, "best.pt"), map_location=dev))
+        models.append(m.eval())
+    model = Ensemble(models)
 
     trees, views = [], []
     for n, rec in enumerate(records):
