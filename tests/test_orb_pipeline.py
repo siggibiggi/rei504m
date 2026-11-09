@@ -318,3 +318,24 @@ def test_landscape_trees_are_measured_and_turning_is_chosen_on_val(tmp_path):
     assert isinstance(summary["turn_landscape"], bool)  # chosen on the val trees
     assert summary["test_by_camera"]["landscape"]["trees"] == 2 and not summary["test_by_camera"]["portrait"].get("trees")
     assert summary["test_orb_masks"]["mae_cm"] < 2.0  # the landscape camera reading is used for these trees
+
+
+def test_turned_strips_give_the_same_masks_back(tmp_path):
+    """US22 phone model: only a breast-height strip is drawn. Turning a landscape tree's strips must change nothing
+    for a model that only looks at each pixel, also when the strips differ in shape (drawn one at a time)."""
+    rng = np.random.default_rng(1)
+    imgs = rng.integers(0, 120, (7, 72, 128, 3)).astype(np.uint8)
+    imgs[:, 30:42, 20:110, 0] = 250
+    np.save(tmp_path / "images.npy", imgs)
+    np.save(tmp_path / "masks.npy", np.zeros((7, 72, 128), np.uint8))
+
+    class RedIsTrunk(torch.nn.Module):
+        def forward(self, x):
+            return (x[:, :1] - 1.0) * 20
+
+    measure = train_seg.Measurer(str(tmp_path), {"full_size": [256, 144]}, [], torch.device("cpu"), 20.0, strip=24)
+    boxes = [(0, 72, 50, 74)] * 6 + [(20, 44, 0, 128)]  # six sideways strips and one across a tilted photo
+    small, _ = measure.predict(RedIsTrunk(), 0, boxes=boxes)
+    small_t, _ = measure.predict(RedIsTrunk(), 0, turn=True, boxes=boxes)
+    assert (small == small_t).all()
+    assert small[0, 36, 60] and not small[0, 36, 10]  # drawn inside the strip only

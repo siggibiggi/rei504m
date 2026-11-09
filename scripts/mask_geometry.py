@@ -188,6 +188,26 @@ def start_point(tree, conv, height):
     return np.array([x[0], height, x[1]]) if np.all(np.isfinite(x)) else np.array([0.0, height, 0.0])
 
 
+def breast_strip_box(view, conv, point, small_hw, full_hw, strip_width):
+    """(r0, r1, c0, c1) box in a `small_hw = (H, W)` photo around breast height `point`, from camera geometry only."""
+    from seg_model import strip_box
+    h, w = small_hw
+    h_full, w_full = full_hw
+    px, depth = pixel(conv, view, point)
+    p = across(conv, view, point)
+    sideways = bool(abs(p[1]) >= abs(p[0]))
+    if depth <= 0.05 or not np.all(np.isfinite(px)):
+        return strip_box(h, w, strip_width, center=None, sideways=sideways)
+    center = px[0] * (w / w_full) if sideways else px[1] * (h / h_full)
+    return strip_box(h, w, strip_width, center=center, sideways=sideways)
+
+
+def tree_strip_boxes(tree, conv, height, small_hw, full_hw, strip_width):
+    """Breast-height strip boxes for all 7 views of `tree`, using only where the cameras look (`start_point`)."""
+    point = start_point(tree, conv, height)
+    return [breast_strip_box(v, conv, point, small_hw, full_hw, strip_width) for v in tree.views]
+
+
 def dbh_from_masks(tree, conv, height, rounds=3):
     """Trunk circle at `height` from the masks and cameras only.
 
