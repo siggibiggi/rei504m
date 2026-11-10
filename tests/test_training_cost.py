@@ -4,7 +4,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
-from training_cost import cost_rows, markdown_table, run_hours
+from training_cost import cost_rows, main, markdown_table, run_hours
 
 
 def test_one_hour_costs():
@@ -20,6 +20,15 @@ def test_half_hour_halves_the_cost():
     rows = {r["where"].split()[0]: r for r in cost_rows(0.5)}
     assert rows["GCP"]["run_cost"] == "$1.83"
     assert rows["JURECA"]["per_gpu_cost"] == "16 core-h"
+
+
+def test_job_hours_override_summary(tmp_path, capsys):
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps({"seconds": 3060, "device": "NVIDIA A100-SXM4-40GB"}))
+    main(["--summary", str(summary), "--hours", "1.0"])
+    out = capsys.readouterr().out
+    assert "1.00 h on NVIDIA A100" in out
+    assert "$3.67" in out
 
 
 def test_hours_from_run_summary(tmp_path):

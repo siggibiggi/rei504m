@@ -22,4 +22,6 @@ srun python scripts/train_seg.py \
     --runs "$GROUP_DIR/runs" \
     --seed "${SEED:-0}" --workers 12 "$@"
 
-python scripts/training_cost.py --summary "$RUN_DIR/summary.json" --out "$RUN_DIR/training_cost.md"
+JOB_HOURS=$(awk "BEGIN { print $SECONDS / 3600 }")
+python scripts/training_cost.py --summary "$RUN_DIR/summary.json" --hours "$JOB_HOURS" \
+    --out "$RUN_DIR/training_cost.md"

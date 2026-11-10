@@ -54,7 +54,7 @@ def cost_rows(hours):
         "price": "no money, project core-hours",
         "run_cost": f"{JURECA_CORES_PER_NODE * hours:.0f} core-h (whole node)",
         "per_gpu_cost": f"{JURECA_CORES_PER_NODE / JURECA_GPUS_PER_NODE * hours:.0f} core-h",
-        "link": "https://apps.fz-juelich.de/jsc/hps/jureca/configuration.html",
+        "link": "https://apps.fz-juelich.de/jsc/hps/jureca/accounting.html",
     })
     return rows
 
@@ -75,13 +75,15 @@ def markdown_table(hours, device=""):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Cost of one training run on AWS, GCP and Azure A100s next to JURECA")
-    group = p.add_mutually_exclusive_group()
-    group.add_argument("--hours", type=float, default=1.0, help="length of one training run on one A100")
-    group.add_argument("--summary", help="summary.json of a train_seg.py run, for its measured time")
+    p.add_argument("--hours", type=float, default=None,
+                   help="billed time of one run: the whole job, not only the training (default 1 h, or the summary's time)")
+    p.add_argument("--summary", help="summary.json of a train_seg.py run, for its GPU and training time")
     p.add_argument("--out", default=None, help="also write the table to this markdown file")
     args = p.parse_args(argv)
 
-    hours, device = run_hours(args.summary) if args.summary else (args.hours, "")
+    hours, device = run_hours(args.summary) if args.summary else (1.0, "")
+    if args.hours is not None:
+        hours = args.hours
     table = markdown_table(hours, device)
     print(table)
     if args.out:
