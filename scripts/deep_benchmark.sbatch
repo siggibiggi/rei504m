@@ -14,6 +14,5 @@ module load Stages/2024 GCCcore/.12.3.0 PyTorch/2.1.2 torchvision/0.16.2
 export TORCH_HOME=$GROUP_DIR/torch_cache
 umask 007
 srun python scripts/benchmark_gpu.py \
-    --model seg \
     --batch-sizes 8 16 \
     --out "$GROUP_DIR/runs/benchmark_deep_${SLURM_JOB_ID}.json" "$@"
