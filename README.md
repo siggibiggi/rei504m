@@ -295,6 +295,7 @@ Good to know:
 | `scripts/depth_check.py` | Older datasets: is the rendered trunk as thick as its circle in Trees.json? (from Orb's depth images) |
 | `tests/` | 82 automatic tests |
 | `DATA_CONTRACT.md` | The agreed format of the data passed from one step of the pipeline to the next |
+| `apps/` | The phone app: `apps/android/` (TreeDBH, measures a real tree's DBH on the phone) and `apps/IOS_PORT.md` (guide for the iOS version) |
 | `docs/JSC_GUIDE.md` | Step-by-step guide to running the whole pipeline on JSC |
 | `docs/images/` | Pictures used in this README |
 
