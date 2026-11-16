@@ -348,9 +348,10 @@ class MainActivity : ComponentActivity() {
                 keyStep *= 2
             }
         }
-        // a fit counts only if it is a believable trunk: radius up to 75 cm, every camera outside the trunk, 0.2 to 5 m away
-        val fit = (if (walkViews.size >= 6) TrunkMath.fitCircle(walkViews) else null)?.takeIf { f ->
-            f.r in 0.005..0.75 && walkViews.all { w ->
+        // the circle most places agree on (places from before or after an ARCore jump are left out); it counts only if
+        // it is a believable trunk: radius up to 75 cm, every agreeing camera outside the trunk, 0.2 to 5 m away
+        val fit = (if (walkViews.size >= 6) TrunkMath.fitCircleRobust(walkViews) else null)?.takeIf { f ->
+            f.r in 0.005..0.75 && f.inliers.map { walkViews[it] }.all { w ->
                 val d = kotlin.math.hypot(w.px - f.cx, w.pz - f.cz); d > f.r + 0.1 && d < 5.0
             }
         }
@@ -360,7 +361,8 @@ class MainActivity : ComponentActivity() {
         val dbh = fit?.let { 200 * it.r } ?: Double.NaN
         val dist = fit?.let { kotlin.math.hypot(pos[0] - it.cx, pos[1] - it.cz) } ?: Double.NaN
         // breast height needs the trunk's distance: the walk-around circle once there is one, else the quick estimate
-        distanceHint = if (!dist.isNaN()) dist else if (!quickDist.isNaN()) quickDist else distanceHint
+        // (the quick estimate only within the distances its model was trained on, 0.2 to 1.3 m)
+        distanceHint = if (!dist.isNaN()) dist else if (quickDist in 0.2..1.3) quickDist else distanceHint
         val now = System.nanoTime()
         if (r.ok && !blurred && estimator != null && now - lastQuickNs > QUICK_EVERY_NS && slowBusy.compareAndSet(false, true)) {
             lastQuickNs = now
@@ -597,7 +599,6 @@ class MainActivity : ComponentActivity() {
                          else "\nBreast height: photo centre (no ground found yet)"),
                     color = Color(0xFFDDDDDD), fontSize = 13.sp,
                 )
-                Text(state.quickStatus, color = Color(0xFFBBBBBB), fontSize = 13.sp)
             }
             Row(
                 Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(16.dp).fillMaxWidth(),
@@ -626,9 +627,7 @@ class MainActivity : ComponentActivity() {
                         "3. Walk slowly around the trunk, keeping it in the cross. The bar shows how far around you are: " +
                         "30 degrees is the least, 60 to 90 degrees is best. The map shows where you stood and the trunk.\n" +
                         "4. Save tree. The app keeps 7 photos spread around the trunk with the camera positions, like " +
-                        "Orb's trees. No depth is used. Write the tape value in the note (for example: tape 23.5).\n" +
-                        "5. The quick estimate under the bar comes from one photo at a time (a model trained on Orb's " +
-                        "synthetic trees guesses the distance). It is rough: the walk-around DBH is the measurement.\n\n" +
+                        "Orb's trees. No depth is used. Write the tape value in the note (for example: tape 23.5).\n\n" +
                         "White box: the strip the model reads. Blue dots: trunk it found. Line: trunk edges " +
                         "(yellow measuring, green locked, red problem). Breast height is 1.3 m above the ground " +
                         "once the phone has seen the ground."

@@ -230,3 +230,42 @@ class CapturePhotosClockwiseTest {
         assertEquals(listOf(0, 5, 10, 15, 20, 25, 30), TrunkMath.spreadPicks(bearings, 7))
     }
 }
+
+class RobustFitTest {
+    private fun view(px: Double, pz: Double, cx: Double, cz: Double, r: Double): TrunkMath.View2D {
+        val dx = cx - px; val dz = cz - pz
+        val d = kotlin.math.hypot(dx, dz)
+        val base = kotlin.math.atan2(dz, dx)
+        val half = kotlin.math.asin(r / d)
+        fun dir(a: Double) = doubleArrayOf(kotlin.math.cos(a), kotlin.math.sin(a))
+        return TrunkMath.View2D(px, pz, dir(base - half), dir(base + half))
+    }
+
+    private fun arc(cx: Double, cz: Double, r: Double, from: Double, to: Double, n: Int, shiftX: Double = 0.0) =
+        (0 until n).map { i ->
+            val a = Math.toRadians(from + (to - from) * i / (n - 1))
+            // shiftX: ARCore came back with the world moved: the photo still shows the trunk from the true place,
+            // but the camera place it reports is off by that much
+            view(cx + 0.9 * kotlin.math.cos(a), cz + 0.9 * kotlin.math.sin(a), cx, cz, r).let { it.copy(px = it.px + shiftX) }
+        }
+
+    @Test
+    fun placesAfterAJumpAreOutvoted() {
+        // a 30 cm trunk: 30 good places over 70 degrees, then 12 places after a 25 cm world jump
+        val good = arc(0.0, 0.0, 0.15, 0.0, 70.0, 30)
+        val shifted = arc(0.0, 0.0, 0.15, 70.0, 100.0, 12, shiftX = 0.25)
+        val fit = TrunkMath.fitCircleRobust(good + shifted)!!
+        assertEquals(30.0, 200 * fit.r, 0.1)
+        assertEquals(0.0, fit.cx, 1e-3)
+        assertEquals(true, fit.inliers.all { it < 30 })
+        assertEquals(70.0, fit.spanDeg, 0.5)
+    }
+
+    @Test
+    fun cleanWalkGivesTheSameAsThePlainFit() {
+        val views = arc(0.4, -1.2, 0.12, 60.0, 120.0, 20)
+        val robust = TrunkMath.fitCircleRobust(views)!!
+        assertEquals(24.0, 200 * robust.r, 0.05)
+        assertEquals(20, robust.used)
+    }
+}

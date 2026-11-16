@@ -123,7 +123,8 @@ object TrunkMath {
     /** One photo seen from above: the camera position and the two trunk-edge directions on the ground plane (x, z). */
     data class View2D(val px: Double, val pz: Double, val d1: DoubleArray, val d2: DoubleArray)
 
-    data class Circle(val cx: Double, val cz: Double, val r: Double, val rmsCm: Double, val used: Int, val spanDeg: Double)
+    data class Circle(val cx: Double, val cz: Double, val r: Double, val rmsCm: Double, val used: Int, val spanDeg: Double,
+                      val inliers: List<Int> = emptyList())
 
     /**
      * The trunk circle from the edge lines of several photos (least squares), like fit_circle in the project's
@@ -153,6 +154,43 @@ object TrunkMath {
             return Circle(sol[0], sol[1], sol[2], 100 * sqrt(miss.map { it * it }.average()), keep.size, angularSpan(bearings))
         }
         return null
+    }
+
+    /** How far a photo's two edge lines miss the circle (m): the larger of the two. */
+    fun lineMiss(v: View2D, c: Circle): Double {
+        fun miss(d: DoubleArray): Double {
+            val n = sqrt(d[0] * d[0] + d[1] * d[1])
+            val dist = abs(d[0] * (c.cz - v.pz) - d[1] * (c.cx - v.px)) / n  // centre to the line
+            return abs(dist - c.r)
+        }
+        return maxOf(miss(v.d1), miss(v.d2))
+    }
+
+    /**
+     * The circle most places agree on (RANSAC). ARCore sometimes loses its place for a moment and comes back with the
+     * world shifted, so places from before and after such a jump do not fit one circle. Many small groups of 4 places
+     * are fitted; the circle that the most places agree with (lines within tolM) wins and is fitted again to those
+     * places only. Fixed seed: the same places always give the same circle.
+     */
+    fun fitCircleRobust(views: List<View2D>, tolM: Double = 0.015, iterations: Int = 150, minInliers: Int = 6,
+                        seed: Long = 1L): Circle? {
+        if (views.size < minInliers) return null
+        val rnd = java.util.Random(seed)
+        var best: List<Int> = emptyList()
+        var bestRms = Double.MAX_VALUE
+        repeat(iterations) {
+            val pick = HashSet<Int>()
+            while (pick.size < 4) pick += rnd.nextInt(views.size)
+            val c = fitCircle(pick.map { views[it] }, maxMissM = Double.MAX_VALUE, minViews = 4) ?: return@repeat
+            if (c.r !in 0.005..0.75) return@repeat
+            val miss = views.map { lineMiss(it, c) }
+            val inl = views.indices.filter { miss[it] <= tolM }
+            val rms = if (inl.isEmpty()) Double.MAX_VALUE else sqrt(inl.map { miss[it] * miss[it] }.average())
+            if (inl.size > best.size || (inl.size == best.size && rms < bestRms)) { best = inl; bestRms = rms }
+        }
+        if (best.size < minInliers) return null
+        val fit = fitCircle(best.map { views[it] }, maxMissM = tolM, minViews = minInliers) ?: return null
+        return fit.copy(inliers = best)
     }
 
     /** The smallest arc (degrees) that holds all the bearings. */

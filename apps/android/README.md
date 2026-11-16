@@ -6,17 +6,20 @@ It measures the trunk diameter at breast height (1.3 m) of a real tree **without
 
 - **Walk around**: walk slowly around the trunk. In every frame the trunk mask model finds the trunk's two edges at
   breast height; with ARCore's camera position each frame gives two lines that touch the trunk. The trunk circle is
-  fitted to all lines (the project's two-step method, 0.39 cm on Orb's synthetic trees). ARCore depth is switched off.
+  fitted to the lines most places agree on (RANSAC: ARCore sometimes comes back from a tracking drop with the world
+  shifted, and those places are outvoted), the project's two-step method, 0.39 cm on Orb's synthetic trees.
+  ARCore depth is switched off.
 - The photos must be taken far enough apart: on Orb's real Haukadalur trees the two posed photos were only about
   6 degrees apart and the distance could not be found well. The app shows a bar for how far around the trunk you
   are: at least 30 degrees for a DBH, 60 to 90 degrees is best.
-- **Quick estimate** (rough, one photo at a time, about every 1.5 s): a model trained on Orb's synthetic trees guesses
+- **Quick estimate** (not shown on screen since 16 Nov, only saved: rough, one photo at a time, about every 1.5 s): a model trained on Orb's synthetic trees guesses
   the distance to the trunk from the photo and the trunk mask ("the NN learns from the imagery"), and
   DBH = 2 D sin(a/2) from the trunk edges. On Orb's 47 real Haukadalur trees this model gave 2.41 cm median error
   (with the JURECA scripts' full-photo masks; the phone version is not yet tested on real trees).
   The S24's photo is narrower than Orb's at the same lens scale, so the border is padded; a rough check on Orb's
   sample photos reads the distance about 5% short with that padding (tools/export_distance.py). Shown and saved next to the walk-around DBH,
-  never instead of it. It also places breast height before the walk-around circle exists.
+  never instead of it. On 154 public real trees standing 1.5 to 8 m away it failed (distance read at half;
+  its model only saw 0.1 to 1.3 m), see tools/offline_public_trees.py. It also places breast height (only within 0.2 to 1.3 m) before the walk-around circle exists.
 - Each saved tree also keeps **7 photos spread around the trunk with their cameras**, in the layout of Orb's
   datasets (Trees.json), so our own real trees with a tape DBH can be run through the project's scripts.
 
@@ -55,7 +58,7 @@ trunk edges at breast height (red: problem, yellow: measuring, green: enough of 
 ## Build
 Android Studio (AGP 9.5, Kotlin 2.2, compileSdk 37, minSdk 26), or from the command line with Android Studio's JDK:
 `JAVA_HOME=".../Android Studio/jbr" ./gradlew.bat testDebugUnitTest assembleDebug`, then
-`adb install -r app/build/outputs/apk/debug/app-debug.apk`. Unit tests (18): `TrunkMathTest` (edge
+`adb install -r app/build/outputs/apk/debug/app-debug.apk`. Unit tests (20): `TrunkMathTest` (edge
 search, rays), `WalkAroundTest` (circle fit on known trunks, outlier dropped, pose noise), `FullChainTest` (pixels to
 rays to circle), `CapturePhotosTest` (7 photos spread over the walk, tape value, position format).
 The model file `app/src/main/assets/trunk_strip_light.onnx` is exported from the project repo's
