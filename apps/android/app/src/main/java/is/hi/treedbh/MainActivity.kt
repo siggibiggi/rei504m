@@ -8,6 +8,7 @@ import android.location.LocationManager
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -112,11 +113,15 @@ class MainActivity : ComponentActivity() {
     @Volatile private var quickDbh = Double.NaN
     @Volatile private var quickGeneration = 0                  // bumped by a reset: older estimates are dropped
     private var lastQuickNs = 0L
+    private var lastLogMs = 0L
     private val state = MeasureState()
     private var displayRotation = 0
     @Volatile private var lastSnapshot: Snapshot? = null
     @Volatile private var lostSinceNs = 0L                     // when tracking was lost (0: tracking)
     @Volatile private var trackingSinceNs = 0L                 // when tracking (re)started
+    @Volatile private var losses = 0                           // tracking losses (any length), for the log
+    @Volatile private var notTrackedFrames = 0
+    @Volatile private var trackedFrames = 0
     private var resetForLoss = false
     private var lastNotTrackingMsg = ""
     private var lastPose: Pair<FloatArray, FloatArray>? = null
@@ -139,6 +144,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)  // no sleep while measuring
         analyzer = TrunkAnalyzer(this)
         store = TreeStore(this)
         slow.execute {
@@ -171,7 +177,9 @@ class MainActivity : ComponentActivity() {
                 }
                 session = Session(this).also { s ->
                     val config = Config(s).apply {
-                        depthMode = Config.DepthMode.DISABLED  // no depth, like Orb Vision: camera positions and photos only
+                        // no depth, like Orb Vision: camera positions and photos only. (Tested 16 Nov: depth on did not
+                        // make ARCore's tracking any steadier on the S24, about 6 losses a second either way.)
+                        depthMode = Config.DepthMode.DISABLED
                         focusMode = Config.FocusMode.AUTO
                         updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                         planeFindingMode = Config.PlaneFindingMode.HORIZONTAL  // the ground, for breast height
@@ -244,19 +252,23 @@ class MainActivity : ComponentActivity() {
                     else -> "Starting tracking: slide the phone slowly sideways"
                 }
                 val now = System.nanoTime()
-                if (lostSinceNs == 0L) { lostSinceNs = now; resetForLoss = false }
+                notTrackedFrames++
+                if (lostSinceNs == 0L) { lostSinceNs = now; resetForLoss = false; losses++ }
                 val lostFor = now - lostSinceNs
                 // the world can shift when tracking comes back, so positions from before and after do not mix:
                 // any loss longer than a flicker restarts the measurement
                 if (lostFor > 150_000_000L && !resetForLoss) { resetForLoss = true; resetMeasurement() }
                 if (lostFor > 300_000_000L && why != lastNotTrackingMsg) {  // no message for a short flicker
                     lastNotTrackingMsg = why
-                    runOnUiThread { state.status = why }
+                    runOnUiThread { state.status = why; state.reading = null }  // no old trunk drawn while lost
+                    Log.i(TAG, "not tracking: $why")
                 }
                 return
             }
-            if (lostSinceNs != 0L || trackingSinceNs == 0L) trackingSinceNs = System.nanoTime()
+            // a flicker (lost under 150 ms, no reset) does not restart the 1 s of stable tracking; a real loss does
+            if (trackingSinceNs == 0L || (lostSinceNs != 0L && resetForLoss)) trackingSinceNs = System.nanoTime()
             lostSinceNs = 0L
+            trackedFrames++
             lastNotTrackingMsg = ""
             val now = System.nanoTime()
             if (now - lastAnalysis < 200_000_000L || busy.get()) return
@@ -399,6 +411,18 @@ class MainActivity : ComponentActivity() {
             }
         }
         val keys = keyframes.size
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastLogMs >= 1000) {  // once a second, for watching a test live: adb logcat -s TreeDBH
+            lastLogMs = nowMs
+            Log.i(TAG, String.format(Locale.US,
+                "ok=%b edges=%b trunk_px=%d msg='%s' | speed %.2f m/s turn %.0f deg/s blurred=%b | places %d span %.0f " +
+                    "fit %s rms %s | photos %d | quick %s at %s m | model %d ms | ground %b | tracking %.1f s, losses %d, " +
+                    "frames tracked %d lost %d, usable %b moved %.3f",
+                r.ok, v != null, r.maskPoints.size / 2, r.message, speed, turn, blurred, walkViews.size, span,
+                num(dbh), num(fit?.rmsCm ?: Double.NaN), keys, num(quickDbh), num(quickDist), r.modelMs, r.fromGround,
+                (System.nanoTime() - trackingSinceNs) / 1e9, losses, trackedFrames, notTrackedFrames, usable,
+                if (moved == Double.MAX_VALUE) -1.0 else moved))
+        }
         runOnUiThread {
             state.reading = r
             state.modelMs = r.modelMs
@@ -668,6 +692,7 @@ class MainActivity : ComponentActivity() {
         const val FULL_SPAN_DEG = 90f
         const val KEY_STEP_M = 0.05       // kept photos at least 5 cm apart
         const val MAX_KEYFRAMES = 60
+        const val TAG = "TreeDBH"
         const val CAPTURE_PHOTOS = 7      // like Orb's 7 photos per tree
         const val QUICK_EVERY_NS = 1_500_000_000L  // the quick estimate at most every 1.5 s
     }
