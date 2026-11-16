@@ -84,6 +84,7 @@ data class Reading(
     val view: TrunkMath.View2D? = null,                 // the two edge lines seen from above
     val modelMs: Long = 0,
     val fromGround: Boolean = false,                    // breast height placed 1.3 m above the ground (else photo centre)
+    val angleRad: Double = Double.NaN,                  // angle between the rays through the two edges
 )
 
 /**
@@ -174,7 +175,7 @@ class TrunkAnalyzer(context: Context) {
 
         if (view == null) return Reading(false, "Hold the phone level, trunk through the cross",
             edges = edges, strip = stripCorners, maskPoints = maskPoints, modelMs = modelMs, fromGround = fromGround)
-        return Reading(true, "", edges, stripCorners, maskPoints, view, modelMs, fromGround)
+        return Reading(true, "", edges, stripCorners, maskPoints, view, modelMs, fromGround, angle)
     }
 
     fun close() = session.close()

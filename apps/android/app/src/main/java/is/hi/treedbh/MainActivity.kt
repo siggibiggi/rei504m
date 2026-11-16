@@ -90,6 +90,9 @@ class MeasureState {
     var walkRadius by mutableStateOf(Double.NaN)       // fitted trunk radius (m)
     var keyframes by mutableStateOf(0)                 // photos kept for the capture
     var saving by mutableStateOf(false)                // a save is running: no second save of the same tree
+    var quickDbhCm by mutableStateOf(Double.NaN)       // quick one-photo estimate (distance model), median of the last 5
+    var quickDistM by mutableStateOf(Double.NaN)
+    var quickStatus by mutableStateOf("Quick estimate: loading the models ...")
 }
 
 class MainActivity : ComponentActivity() {
@@ -101,6 +104,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var store: TreeStore
     private val worker = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
+    private val slow = Executors.newSingleThreadExecutor()     // the quick estimate's two big models (about 1 s)
+    private val slowBusy = AtomicBoolean(false)
+    @Volatile private var estimator: DistanceEstimator? = null // set and used on `slow`; others only check for null
+    private val quick = ArrayDeque<Pair<Double, Double>>()     // (dbh cm, distance m) of the last estimates, on `slow`
+    @Volatile private var quickDist = Double.NaN
+    @Volatile private var quickDbh = Double.NaN
+    @Volatile private var quickGeneration = 0                  // bumped by a reset: older estimates are dropped
+    private var lastQuickNs = 0L
     private val state = MeasureState()
     private var displayRotation = 0
     @Volatile private var lastSnapshot: Snapshot? = null
@@ -130,6 +141,13 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         analyzer = TrunkAnalyzer(this)
         store = TreeStore(this)
+        slow.execute {
+            val e = try { DistanceEstimator.create(this) } catch (e: Throwable) { null }  // also out of memory
+            estimator = e
+            runOnUiThread {
+                state.quickStatus = if (e == null) "Quick estimate: off (model files not in this app)" else "Quick estimate: --"
+            }
+        }
         glView = GLSurfaceView(this).apply {
             preserveEGLContextOnPause = true
             setEGLContextClientVersion(2)
@@ -187,6 +205,8 @@ class MainActivity : ComponentActivity() {
         session?.close()
         worker.execute { analyzer.close() }  // after any model run still going
         worker.shutdown()
+        slow.execute { estimator?.close() }
+        slow.shutdown()
     }
 
     /** The camera loop: draws the camera image and, about 5 times a second, hands a frame to the analyzer. */
@@ -327,7 +347,36 @@ class MainActivity : ComponentActivity() {
         val locked = fit != null && span >= MIN_SPAN_DEG && fit.used >= 8
         val dbh = fit?.let { 200 * it.r } ?: Double.NaN
         val dist = fit?.let { kotlin.math.hypot(pos[0] - it.cx, pos[1] - it.cz) } ?: Double.NaN
-        if (!dist.isNaN()) distanceHint = dist
+        // breast height needs the trunk's distance: the walk-around circle once there is one, else the quick estimate
+        distanceHint = if (!dist.isNaN()) dist else if (!quickDist.isNaN()) quickDist else distanceHint
+        val now = System.nanoTime()
+        if (r.ok && !blurred && estimator != null && now - lastQuickNs > QUICK_EVERY_NS && slowBusy.compareAndSet(false, true)) {
+            lastQuickNs = now
+            val angle = r.angleRad
+            val gen = quickGeneration
+            slow.execute {
+                try {
+                    val d = estimator?.distance(s) ?: Double.NaN
+                    if (gen == quickGeneration && d.isFinite() && d in 0.1..5.0 && angle.isFinite()) {
+                        // a reset clears quick on this same thread, so after this check nothing old can come back
+                        quick.addLast(200 * d * kotlin.math.sin(angle / 2) to d)  // DBH = 2 D sin(a/2), in cm
+                        while (quick.size > 5) quick.removeFirst()
+                        quickDbh = TrunkMath.median(quick.map { it.first })
+                        quickDist = TrunkMath.median(quick.map { it.second })
+                        val (qd, qm) = quickDbh to quickDist
+                        runOnUiThread {
+                            state.quickDbhCm = qd; state.quickDistM = qm
+                            state.quickStatus = String.format(Locale.US,
+                                "Quick estimate (one photo, rough): %.1f cm at %.2f m", qd, qm)
+                        }
+                    }
+                } catch (e: Throwable) {
+                    runOnUiThread { state.quickStatus = "Quick estimate failed: ${e.message}" }
+                } finally {
+                    slowBusy.set(false)
+                }
+            }
+        }
 
         frameLog += String.format(Locale.US,
             "{\"t\":%d,\"speed\":%.3f,\"turn\":%.1f,\"ok\":%b,\"edges\":%b,\"x\":%.3f,\"y\":%.3f,\"z\":%.3f," +
@@ -371,10 +420,16 @@ class MainActivity : ComponentActivity() {
         worker.execute {
             walkViews.clear(); lastWalkPos = null; frameLog.clear(); distanceHint = Double.NaN
             keyframes.clear(); lastKeyPos = null; keyStep = KEY_STEP_M; lastGoodFit = null; lastGroundY = Double.NaN
+            quickGeneration++; quickDist = Double.NaN; quickDbh = Double.NaN
+            try {  // on the slow thread, after any estimate still running, so its values cannot survive the reset
+                slow.execute { quick.clear(); quickDist = Double.NaN; quickDbh = Double.NaN }
+            } catch (e: java.util.concurrent.RejectedExecutionException) {}  // the app is closing
             runOnUiThread {
                 state.dbhCm = Double.NaN; state.spreadCm = Double.NaN; state.distanceM = Double.NaN
                 state.frames = 0; state.locked = false; state.walkViews = 0; state.walkSpanDeg = 0.0
                 state.walkMap = null; state.walkRadius = Double.NaN; state.keyframes = 0; state.saving = false
+                state.quickDbhCm = Double.NaN; state.quickDistM = Double.NaN
+                if (estimator != null) state.quickStatus = "Quick estimate: --"
             }
         }
     }
@@ -402,7 +457,8 @@ class MainActivity : ComponentActivity() {
             val dist = lastWalkPos?.let { kotlin.math.hypot(it[0] - fit.cx, it[1] - fit.cz) } ?: Double.NaN
             val rec = TreeRecord(
                 time = "", dbhCm = dbh, fitRmsCm = fit.rmsCm, distanceM = dist, places = fit.used,
-                spanDeg = fit.spanDeg, lat = null, lon = null, note = note, photo = "", log = "", capture = "",
+                spanDeg = fit.spanDeg, quickDbhCm = quickDbh, lat = null, lon = null, note = note, photo = "", log = "",
+                capture = "",
             )
             val bearings = keyframes.map {
                 Math.toDegrees(kotlin.math.atan2(it.position[2] - fit.cz, it.position[0] - fit.cx))
@@ -517,6 +573,7 @@ class MainActivity : ComponentActivity() {
                          else "\nBreast height: photo centre (no ground found yet)"),
                     color = Color(0xFFDDDDDD), fontSize = 13.sp,
                 )
+                Text(state.quickStatus, color = Color(0xFFBBBBBB), fontSize = 13.sp)
             }
             Row(
                 Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(16.dp).fillMaxWidth(),
@@ -545,7 +602,9 @@ class MainActivity : ComponentActivity() {
                         "3. Walk slowly around the trunk, keeping it in the cross. The bar shows how far around you are: " +
                         "30 degrees is the least, 60 to 90 degrees is best. The map shows where you stood and the trunk.\n" +
                         "4. Save tree. The app keeps 7 photos spread around the trunk with the camera positions, like " +
-                        "Orb's trees. No depth is used. Write the tape value in the note (for example: tape 23.5).\n\n" +
+                        "Orb's trees. No depth is used. Write the tape value in the note (for example: tape 23.5).\n" +
+                        "5. The quick estimate under the bar comes from one photo at a time (a model trained on Orb's " +
+                        "synthetic trees guesses the distance). It is rough: the walk-around DBH is the measurement.\n\n" +
                         "White box: the strip the model reads. Blue dots: trunk it found. Line: trunk edges " +
                         "(yellow measuring, green locked, red problem). Breast height is 1.3 m above the ground " +
                         "once the phone has seen the ground."
@@ -591,7 +650,9 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.size(12.dp))
                         Column {
                             Text(String.format(Locale.US, "DBH %.1f cm  (fit ± %.1f)", t.dbhCm, t.fitRmsCm), fontSize = 18.sp)
-                            Text(String.format(Locale.US, "%.0f° around   %d places   distance %.2f m", t.spanDeg, t.places, t.distanceM), fontSize = 12.sp)
+                            Text(String.format(Locale.US, "%.0f° around   %d places   distance %.2f m", t.spanDeg, t.places,
+                                t.distanceM) + if (t.quickDbhCm.isNaN()) "" else String.format(Locale.US, "   quick %.1f cm",
+                                t.quickDbhCm), fontSize = 12.sp)
                             Text(t.time + if (t.capture.isNotBlank()) "   photos: ${t.capture}" else "", fontSize = 12.sp)
                             if (t.note.isNotBlank()) Text(t.note, fontSize = 13.sp)
                         }
@@ -608,5 +669,6 @@ class MainActivity : ComponentActivity() {
         const val KEY_STEP_M = 0.05       // kept photos at least 5 cm apart
         const val MAX_KEYFRAMES = 60
         const val CAPTURE_PHOTOS = 7      // like Orb's 7 photos per tree
+        const val QUICK_EVERY_NS = 1_500_000_000L  // the quick estimate at most every 1.5 s
     }
 }

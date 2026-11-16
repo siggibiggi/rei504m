@@ -19,6 +19,7 @@ data class TreeRecord(
     val distanceM: Double,    // from the last camera place to the trunk centre
     val places: Int,          // walk-around places used in the circle fit
     val spanDeg: Double,      // how far around the trunk the photos were taken
+    val quickDbhCm: Double,   // the quick one-photo estimate (distance model), NaN if off
     val lat: Double?,
     val lon: Double?,
     val note: String,
@@ -58,7 +59,7 @@ class TreeStore(private val context: Context) {
         File(dir, logName).writeText(log.joinToString("\n") + "\n")
         val captureName = if (photos.isNotEmpty()) "capture_$stamp" else ""
         if (photos.isNotEmpty()) writeCapture(File(dir, captureName), "tree_$stamp", photos, centre, radiusM, groundY,
-            r.dbhCm, safeNote(r.note))
+            r.dbhCm, r.quickDbhCm, safeNote(r.note))
         val rec = r.copy(
             time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(now),
             note = safeNote(r.note), photo = photoName, log = logName, capture = captureName,
@@ -66,6 +67,7 @@ class TreeStore(private val context: Context) {
         if (!csv.exists()) csv.writeText(HEADER + "\n")
         csv.appendText(
             listOf(rec.time, fmt(rec.dbhCm), fmt(rec.fitRmsCm), fmt(rec.distanceM, 3), rec.places, fmt(rec.spanDeg, 0),
+                fmt(rec.quickDbhCm),
                 rec.lat?.let { fmt(it, 6) } ?: "", rec.lon?.let { fmt(it, 6) } ?: "", rec.note, rec.photo, rec.log,
                 rec.capture).joinToString(",") + "\n"
         )
@@ -79,7 +81,7 @@ class TreeStore(private val context: Context) {
      * world y is up, metres.
      */
     private fun writeCapture(folder: File, tree: String, photos: List<Snapshot>, centre: DoubleArray?,
-                             radiusM: Double, groundY: Double, dbhCm: Double, note: String) {
+                             radiusM: Double, groundY: Double, dbhCm: Double, quickDbhCm: Double, note: String) {
         val images = File(folder, "images").apply { mkdirs() }
         val views = JSONArray()
         photos.forEachIndexed { i, s ->
@@ -103,6 +105,7 @@ class TreeStore(private val context: Context) {
             put("Note", note)
             tapeCm(note)?.let { put("TapeDBHcm", it) }
             put("AppDBHcm", dbhCm)
+            if (!quickDbhCm.isNaN()) put("QuickDBHcm", quickDbhCm)
             if (centre != null && !radiusM.isNaN()) put("AppCircle", JSONObject().apply {
                 // the height of the circle is only known when ARCore found the ground (breast height = ground + 1.3 m)
                 if (!groundY.isNaN()) put("Centre", xyz(centre[0], groundY + 1.3, centre[1]))
@@ -127,10 +130,10 @@ class TreeStore(private val context: Context) {
         return lines.drop(1).filter { it.isNotBlank() }.mapNotNull { line ->
             val p = line.split(",")
             if (p.size < cols.size) return@mapNotNull null
-            fun d(k: String) = p[cols.getValue(k)].toDoubleOrNull() ?: Double.NaN
-            fun t(k: String) = p[cols.getValue(k)]
+            fun t(k: String) = cols[k]?.let { p[it] } ?: ""  // a column an older file lacks reads as empty
+            fun d(k: String) = t(k).toDoubleOrNull() ?: Double.NaN
             TreeRecord(t("time"), d("dbh_cm"), d("fit_rms_cm"), d("distance_m"), t("places").toIntOrNull() ?: 0,
-                d("span_deg"), t("lat").toDoubleOrNull(), t("lon").toDoubleOrNull(), t("note"), t("photo"), t("log"),
+                d("span_deg"), d("quick_dbh_cm"), t("lat").toDoubleOrNull(), t("lon").toDoubleOrNull(), t("note"), t("photo"), t("log"),
                 t("capture"))
         }.reversed()
     }
@@ -159,7 +162,7 @@ class TreeStore(private val context: Context) {
     private fun fmt(x: Double, digits: Int = 2) = if (x.isNaN()) "" else String.format(Locale.US, "%.${digits}f", x)
 
     companion object {
-        const val HEADER = "time,dbh_cm,fit_rms_cm,distance_m,places,span_deg,lat,lon,note,photo,log,capture"
+        const val HEADER = "time,dbh_cm,fit_rms_cm,distance_m,places,span_deg,quick_dbh_cm,lat,lon,note,photo,log,capture"
 
         /** Orb's position format: "X=... Y=... Z=..." */
         fun xyz(x: Double, y: Double, z: Double) = String.format(Locale.US, "X=%.5f Y=%.5f Z=%.5f", x, y, z)

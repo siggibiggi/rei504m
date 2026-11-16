@@ -13,3 +13,6 @@
 .externalNativeBuild
 .cxx
 local.properties
+# the quick estimate's two big models (100 MB): made by tools/export_distance.py, not kept in git
+app/src/main/assets/trunk_full.onnx
+app/src/main/assets/trunk_distance.onnx
