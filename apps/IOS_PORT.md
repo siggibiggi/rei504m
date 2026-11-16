@@ -1,17 +1,21 @@
 # Porting TreeDBH to iOS
 
 A guide for building the iOS version from the Android app in `android/`. The measuring logic is small and is
-plain maths, so most of it ports line by line. The work is in the phone-specific parts: camera image, camera pose,
-depth and the model runtime. Read `android/README.md` first to see how the app is used.
+plain maths, so most of it ports line by line. The work is in the phone-specific parts: camera image, camera pose
+and the model runtime. Read `android/README.md` first to see how the app is used.
+
+**No depth (since Orb's reply to our 12 Nov email).** Orb wants the method to use only the camera positions and the
+photos, like Orb Vision. The Android app no longer uses depth or hit tests: walk-around is the only method, so the
+iOS version works on every iPhone, LiDAR or not. The depth and hit-test notes below are kept only as history.
 
 ## The files, and what to port
 
 | Android file | What it does | iOS |
 |---|---|---|
 | `TrunkMath.kt` | All the geometry: edge search in the mask, sub-pixel edges, angle between rays, DBH from angle + distance, circle fit for walk-around, breast-height column. No Android code in it. | Port line by line to Swift (`TrunkMath.swift`). Port `TrunkMathTest.kt` to XCTest too: same inputs, same expected numbers. If those tests pass, the maths is the same. |
-| `TrunkAnalyzer.kt` | One camera frame to one reading: cuts the 96 px strip, runs the model, finds the edges, gets the distance, sanity checks. | Port the logic; swap the image access and the ONNX calls (below). |
-| `MainActivity.kt` | ARCore session, every frame: pose, hit tests, ground plane; steady / lock logic; walk-around collection; the screen (camera, overlay, map, buttons). | Rewrite in SwiftUI + ARKit. Keep the thresholds in the table below. |
-| `TreeStore.kt` | Saves each tree: photo JPG, one line in `trees.csv`, a `.jsonl` log of every frame. Share CSV. | Rewrite (FileManager + share sheet). Keep the **same CSV header**. |
+| `TrunkAnalyzer.kt` | One camera frame to one reading: cuts the 96 px strip, runs the model, finds the edges, turns them into two world rays seen from above, sanity checks. No depth. | Port the logic; swap the image access and the ONNX calls (below). |
+| `MainActivity.kt` | ARCore session (depth off), every frame: pose, ground plane; walk-around circle fit, kept photos (7 saved per tree), progress bar, screen. | Rewrite in SwiftUI + ARKit. Keep the thresholds in the table below. |
+| `TreeStore.kt` | Saves each tree: photo JPG, one line in `trees.csv` (time, dbh_cm, fit_rms_cm, distance_m, places, span_deg, lat, lon, note, photo, log, capture), a `.jsonl` log of every frame, and `capture_<time>/` with 7 photos + Trees.json in Orb's layout. Share CSV. | Rewrite (FileManager + share sheet). Keep the **same CSV header**. |
 | `BackgroundRenderer.kt` | Draws the camera image with OpenGL. | Not needed: `ARSCNView` / `RealityKit ARView` draws the camera for you. |
 | `app/src/main/assets/trunk_strip_light.onnx` | The trunk mask model (11.4 MB). | Use the same file. |
 
@@ -46,28 +50,25 @@ the trunk lies **across** the image: heights run along the image's x, and the tr
    whose middle is more than 4 px from the median middle (a branch). Need **at least 5** runs.
 5. The two edges = median top and median bottom of the runs. **Angle** `a` between the rays through them
    (`angleBetween`). Reject if `a > 60 degrees` (too close).
-6. **Distance to the trunk front `s`**:
+6. *(Removed: the app no longer uses depth.)* **Distance to the trunk front `s`**:
    - First choice: AR hit tests on screen points between the two edges (at 15% to 85% of the way from one edge to
      the other). Need at least 2 hits. Reject if they spread more than 25% of their median.
    - Fallback: the depth map, sampled between the edges, only if it is fresh (< 1 s old) and has data. Reject if
      the spread (IQR) is more than 15% of the median.
-7. **DBH**: `D = s / (1 - sin(a/2))` (distance to the centre), `DBH = 2 D sin(a/2)`. Reject if DBH > 1.5 m.
-8. **Walk-around**: every frame also gives the two edge rays in world space (`worldRay`), seen from above
+7. *(Removed with step 6.)* **DBH**: `D = s / (1 - sin(a/2))` (distance to the centre), `DBH = 2 D sin(a/2)`. Reject if DBH > 1.5 m.
+8. **Walk-around** (the method now): every frame gives the two edge rays in world space (`worldRay`), seen from above
    (x, z only). These go to the circle fit.
 
 ## Every frame in the screen code (`MainActivity`)
 
 | Rule | Value |
 |---|---|
-| Steady (live mode only adds readings when steady) | speed < 5 cm/s and turn < 4 deg/s, no gap > 0.5 s |
-| Moved to another tree (clear live readings) | speed > 0.25 m/s or turn > 20 deg/s |
-| Live readings kept | last 15 |
-| Live **locked** | at least 8 readings and half-IQR <= max(0.5 cm, 3% of DBH) |
 | Blurred (walk-around skips the frame) | speed > 0.4 m/s or turn > 40 deg/s or gap > 0.5 s |
 | Walk-around adds a place | after 1 s of stable tracking, edge rays not near vertical, moved >= 3 cm since the last place, max 400 |
 | Circle fit | from 6 places; drop places whose lines miss the circle by > 2 cm, one at a time, keep >= 4 |
 | Believable fit | radius 0.5 to 75 cm, every camera at least 10 cm outside the trunk and under 5 m away |
-| Walk-around **done** | span >= 30 degrees around the trunk and >= 8 places used |
+| Walk-around **done** | span >= 30 degrees around the trunk and >= 8 places used (60 to 90 degrees is best; the bar is full at 90) |
+| Capture photos | keep a frame every 5 cm walked (max 60, thinned to every second when full); on save pick 7 spread evenly over the walked arc (`spreadPicks`) and write `capture_<time>/Trees.json` + images (see `TreeStore.kt`) |
 | Tracking lost | > 150 ms: reset the measurement; message only after 300 ms |
 | Ground plane | a horizontal upward plane at least 0.5 m below the camera |
 
@@ -80,7 +81,7 @@ the trunk lies **across** the image: heights run along the image's x, and the tr
 | `Camera.getPose()` (position + quaternion) | `ARCamera.transform` (4 x 4 matrix; position = last column, rotation = top-left 3 x 3) | Both: camera looks along -Z, image x right = +X, image y down = -Y, world y is up. So `worldRay` and `breastColumn` should work unchanged, but **check it** (test below). |
 | `Camera.getTrackingState()` | `ARCamera.trackingState` (`.normal`, `.limited(reason)`) | |
 | `Frame.hitTest(x, y)` on `DepthPoint` / `Point` | `ARFrame.raycastQuery(from:allowing:alignment:)` with `.estimatedPlane` + `session.raycast`, or the older `ARFrame.hitTest(_:types: .featurePoint)` | Check whether the point is in view or normalised image coordinates. |
-| Depth API (`acquireDepthImage16Bits`, mm, needs `& 0x1fff` on the S24) | `frameSemantics = .sceneDepth` / `.smoothedSceneDepth`: `ARFrame.sceneDepth.depthMap` (Float32 metres, 256 x 192, lined up with `capturedImage`) | **Only on LiDAR iPhones (Pro models).** On other iPhones there is no depth: live mode must use hit tests only, and walk-around (no depth needed) becomes the main method. |
+| Depth API (`acquireDepthImage16Bits`, mm, needs `& 0x1fff` on the S24) | `frameSemantics = .sceneDepth` / `.smoothedSceneDepth`: `ARFrame.sceneDepth.depthMap` (Float32 metres, 256 x 192, lined up with `capturedImage`) | **Only on LiDAR iPhones (Pro models).** Not needed any more: the app uses no depth, so every iPhone works. |
 | `transformCoordinates2d(IMAGE_PIXELS -> VIEW)` | `ARFrame.displayTransform(for:viewportSize:)` (normalised image to normalised view) | Needed to draw the edges and strip on the screen. |
 | `Plane`, `HORIZONTAL_UPWARD_FACING` | `ARPlaneAnchor` with `planeDetection = .horizontal` | Ground height = the anchor's `transform.columns.3.y`. |
 | Fused location | Core Location | |

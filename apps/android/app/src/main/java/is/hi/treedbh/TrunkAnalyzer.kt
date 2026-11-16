@@ -8,43 +8,30 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.media.Image
 import com.google.ar.core.CameraIntrinsics
-import android.util.Log
 import java.nio.FloatBuffer
 import kotlin.math.roundToInt
 
-/** Everything copied out of one ARCore frame, so the frame's images can be closed straight away. */
+/**
+ * Everything copied out of one ARCore frame, so the frame's image can be closed straight away. No depth: like Orb
+ * Vision, the app only has the photos and where the camera was (Orb's reply to our 12 Nov email: the model should learn from the camera
+ * positions and the images).
+ */
 class Snapshot(
     val width: Int, val height: Int,
     val y: ByteArray, val yRowStride: Int,
     val u: ByteArray, val v: ByteArray, val uvRowStride: Int, val uvPixelStride: Int,
-    val depth: ShortArray?, val depthWidth: Int, val depthHeight: Int, val depthRowStride: Int,
     val lens: TrunkMath.Lens,
     val position: FloatArray,       // camera position in the world (m)
     val rotation: FloatArray,       // camera rotation (quaternion x, y, z, w)
     val timestampNs: Long,
     val toView: FloatArray,         // affine map image pixels -> screen pixels: x' = a x + b y + c, y' = d x + e y + f
     val groundY: Double = Double.NaN,   // height of the ground plane ARCore found (NaN: none yet)
-    val toTexture: FloatArray = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f),  // affine map image pixels -> texture 0..1
-    val hitPoints: FloatArray = FloatArray(0),      // screen x, y pairs where ARCore was asked for the 3D point
-    val hitRangesM: DoubleArray = DoubleArray(0),   // distance camera -> ARCore's 3D point there (m, NaN: no hit)
-    val depthAgeMs: Long = 0,                       // how old the depth image was (ms)
-    val depthFormat: Int = 0,
 ) {
     companion object {
-        fun from(image: Image, depth: Image?, intrinsics: CameraIntrinsics, position: FloatArray,
-                 rotation: FloatArray, timestampNs: Long, toView: FloatArray, groundY: Double,
-                 toTexture: FloatArray, hitPoints: FloatArray = FloatArray(0),
-                 hitRangesM: DoubleArray = DoubleArray(0), depthAgeMs: Long = 0): Snapshot {
+        fun from(image: Image, intrinsics: CameraIntrinsics, position: FloatArray, rotation: FloatArray,
+                 timestampNs: Long, toView: FloatArray, groundY: Double): Snapshot {
             fun bytes(p: Image.Plane): ByteArray { val b = p.buffer; b.rewind(); return ByteArray(b.remaining()).also { b.get(it) } }
             val (yP, uP, vP) = image.planes
-            var depthShorts: ShortArray? = null
-            var dw = 0; var dh = 0; var drs = 0
-            if (depth != null) {
-                val plane = depth.planes[0]
-                val buf = plane.buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                depthShorts = ShortArray(buf.remaining()).also { buf.get(it) }
-                dw = depth.width; dh = depth.height; drs = plane.rowStride / 2
-            }
             val f = intrinsics.focalLength
             val c = intrinsics.principalPoint
             val dims = intrinsics.imageDimensions
@@ -53,9 +40,7 @@ class Snapshot(
             val sy = image.height.toFloat() / dims[1]
             return Snapshot(
                 image.width, image.height, bytes(yP), yP.rowStride, bytes(uP), bytes(vP), uP.rowStride, uP.pixelStride,
-                depthShorts, dw, dh, drs, TrunkMath.Lens(f[0] * sx, f[1] * sy, c[0] * sx, c[1] * sy),
-                position, rotation, timestampNs, toView, groundY, toTexture, depthFormat = depth?.format ?: 0,
-                hitPoints = hitPoints, hitRangesM = hitRangesM, depthAgeMs = depthAgeMs,
+                TrunkMath.Lens(f[0] * sx, f[1] * sy, c[0] * sx, c[1] * sy), position, rotation, timestampNs, toView, groundY,
             )
         }
     }
@@ -71,44 +56,32 @@ class Snapshot(
         return (0xff shl 24) or (r shl 16) or (g shl 8) or b
     }
 
-    /**
-     * Depth in millimetres at a pixel of the camera image (0 = unknown). ARCore's depth image lines up with the
-     * GPU camera texture, not with the CPU image (they can be cropped differently), so the pixel goes through
-     * texture coordinates first, like ARCore's own depth samples.
-     */
-    fun depthMm(x: Float, y: Float): Int {
-        val d = depth ?: return 0
-        val tx = toTexture[0] * x + toTexture[1] * y + toTexture[2]
-        val ty = toTexture[3] * x + toTexture[4] * y + toTexture[5]
-        if (tx !in 0f..1f || ty !in 0f..1f) return 0
-        val dx = (tx * depthWidth).toInt().coerceIn(0, depthWidth - 1)
-        val dy = (ty * depthHeight).toInt().coerceIn(0, depthHeight - 1)
-        // DEPTH16 layout (seen on the Galaxy S24): millimetres in the low 13 bits, a confidence code in the top 3
-        return d[dy * depthRowStride + dx].toInt() and 0x1fff
-    }
-
     fun toScreen(x: Float, y: Float): Pair<Float, Float> =
         (toView[0] * x + toView[1] * y + toView[2]) to (toView[3] * x + toView[4] * y + toView[5])
 
-    /** The photo turned upright (the camera stores it sideways), for saving. */
-    fun uprightBitmap(): Bitmap {
+    /** The photo as the camera stores it (sideways for an upright phone, like Orb's portrait photos): the lens and
+     *  the camera position belong to this one. */
+    fun rawBitmap(): Bitmap {
         val px = IntArray(width * height)
         for (yy in 0 until height) for (xx in 0 until width) px[yy * width + xx] = rgb(xx, yy)
-        val raw = Bitmap.createBitmap(px, width, height, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(px, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    /** The photo turned upright, for the tree list. */
+    fun uprightBitmap(): Bitmap {
+        val raw = rawBitmap()
         return Bitmap.createBitmap(raw, 0, 0, width, height, Matrix().apply { postRotate(90f) }, true)
     }
 }
 
-/** One measurement from one camera frame. */
+/** What one camera frame gives: the trunk edges at breast height and, seen from above, the two edge lines. */
 data class Reading(
-    val ok: Boolean,                                    // a DBH from this frame's depth
+    val ok: Boolean,                                    // both edges found: the frame can join the walk-around fit
     val message: String,
-    val dbhM: Double = Double.NaN,
-    val distanceM: Double = Double.NaN,
     val edges: List<Pair<Float, Float>> = emptyList(),  // trunk edges at breast height, screen pixels
     val strip: List<Pair<Float, Float>> = emptyList(),  // corners of the strip the model looked at, screen pixels
     val maskPoints: FloatArray = FloatArray(0),         // trunk pixels the model drew (a sample), screen x, y pairs
-    val view: TrunkMath.View2D? = null,                 // the two edge lines seen from above, for walk-around mode
+    val view: TrunkMath.View2D? = null,                 // the two edge lines seen from above
     val modelMs: Long = 0,
     val fromGround: Boolean = false,                    // breast height placed 1.3 m above the ground (else photo centre)
 )
@@ -199,95 +172,9 @@ class TrunkAnalyzer(context: Context) {
             TrunkMath.View2D(s.position[0].toDouble(), s.position[2].toDouble(),
                 doubleArrayOf(r1[0], r1[2]), doubleArrayOf(r2[0], r2[2])) else null
 
-        diagnose(s, u, (top + bottom) / 2, edges)
-        // first choice: ARCore's own 3D points on the trunk (hit tests), only those that fall between the edges now
-        val hits = hitsOnTrunk(s, edges)
-        if (hits.size >= 2) {
-            val front = TrunkMath.median(hits)
-            val sortedH = hits.sorted()
-            if (sortedH.last() - sortedH.first() > 0.25 * front)
-                return Reading(false, "Depth unsure on the trunk: move the phone slowly",
-                    edges = edges, strip = stripCorners, maskPoints = maskPoints, view = view, modelMs = modelMs, fromGround = fromGround)
-            val (dbh, centre) = TrunkMath.dbhFromAngle(angle.toDouble(), front)
-            if (dbh > 1.5) return Reading(false, "Not a believable trunk: aim the cross at the trunk",
-                edges = edges, strip = stripCorners, maskPoints = maskPoints, view = view, modelMs = modelMs, fromGround = fromGround)
-            return Reading(true, "", dbh, centre, edges, stripCorners, maskPoints, view, modelMs, fromGround)
-        }
-        // the depth image only as a fallback, and never when it has stopped updating
-        if (s.depthAgeMs > 1000) return Reading(false, "No depth on the trunk yet: move the phone slowly",
-            edges = edges, strip = stripCorners, maskPoints = maskPoints, view = view, modelMs = modelMs, fromGround = fromGround)
-        val depthReady = s.depth?.let { d -> d.count { it.toInt() != 0 } > d.size / 100 } ?: false
-        if (!depthReady) return Reading(false, "Depth not ready yet: move the phone left and right about 20 cm, slowly",
-            edges = edges, strip = stripCorners, maskPoints = maskPoints, view = view, modelMs = modelMs, fromGround = fromGround)
-        // depth at the front of the trunk: the middle part between the edges, a few columns around breast height
-        val depths = mutableListOf<Double>()
-        for (f in listOf(0.35f, 0.45f, 0.5f, 0.55f, 0.65f)) {
-            val vv = top + f * (bottom - top)
-            for (du in -6..6 step 3) {
-                val mm = s.depthMm(u + du, vv)
-                if (mm in 100..8000) depths += mm / 1000.0 * TrunkMath.rayLength(s.lens, u + du, vv)
-            }
-        }
-        if (depths.size < 5) return Reading(false, "No depth on the trunk yet: move the phone slowly",
-            edges = edges, strip = stripCorners, maskPoints = maskPoints, view = view, modelMs = modelMs, fromGround = fromGround)
-        // the trunk front is one surface: if the depth samples on it disagree a lot, the depth is not to be trusted
-        val front = TrunkMath.median(depths)
-        val sorted = depths.sorted()
-        val iqr = sorted[(sorted.size * 3) / 4] - sorted[sorted.size / 4]
-        if (iqr > 0.15 * front) return Reading(false, "Depth unsure on the trunk: move the phone slowly",
-            edges = edges, strip = stripCorners, maskPoints = maskPoints, view = view, modelMs = modelMs, fromGround = fromGround)
-        val (dbh, centre) = TrunkMath.dbhFromAngle(angle.toDouble(), front)
-        if (dbh > 1.5) return Reading(false, "Not a believable trunk: aim the cross at the trunk",
-            edges = edges, strip = stripCorners, maskPoints = maskPoints, view = view, modelMs = modelMs, fromGround = fromGround)
-        return Reading(true, "", dbh, centre, edges, stripCorners, maskPoints, view, modelMs, fromGround)
-    }
-
-    private var lastDiag = 0L
-
-    /** The hit-test distances whose screen point lies on the trunk now: between the two edges, near their line. */
-    private fun hitsOnTrunk(s: Snapshot, edges: List<Pair<Float, Float>>): List<Double> {
-        if (edges.size != 2) return emptyList()
-        val (ax, ay) = edges[0]; val (bx, by) = edges[1]
-        val ex = bx - ax; val ey = by - ay
-        val len2 = ex * ex + ey * ey
-        if (len2 < 1f) return emptyList()
-        val len = kotlin.math.sqrt(len2)
-        val out = ArrayList<Double>()
-        for (i in s.hitRangesM.indices) {
-            val r = s.hitRangesM[i]
-            if (r.isNaN() || r !in 0.1..8.0) continue
-            val px = s.hitPoints[2 * i] - ax; val py = s.hitPoints[2 * i + 1] - ay
-            val along = (px * ex + py * ey) / len2            // 0 at one edge, 1 at the other
-            val across = kotlin.math.abs(px * ey - py * ex) / len  // pixels away from the edge line
-            if (along in 0.15f..0.85f && across < 0.3f * len) out += r
-        }
-        return out
-    }
-
-    /** Once a second: what the depth looks like where the trunk is (adb logcat -s TreeDBH). */
-    private fun diagnose(s: Snapshot, u: Float, v: Float, edges: List<Pair<Float, Float>>) {
-        val now = System.currentTimeMillis()
-        if (now - lastDiag < 1000) return
-        lastDiag = now
-        val t = s.toTexture
-        val tx = t[0] * u + t[1] * v + t[2]; val ty = t[3] * u + t[4] * v + t[5]
-        val d = s.depth
-        val nonZero = d?.count { it.toInt() != 0 } ?: -1
-        Log.i("TreeDBH", "depth age ${s.depthAgeMs} ms | hits " +
-            s.hitRangesM.joinToString(" ") { String.format(java.util.Locale.US, "%.3f", it) } +
-            " | on trunk " + hitsOnTrunk(s, edges).joinToString(" ") { String.format(java.util.Locale.US, "%.3f", it) })
-        if (d != null) {
-            val v = d.map { it.toInt() and 0xffff }.sorted()
-            val low13 = d.map { it.toInt() and 0x1fff }.sorted()
-            Log.i("TreeDBH", String.format(java.util.Locale.US,
-                "depth format %d | values min %d p10 %d median %d p90 %d max %d | low 13 bits: p10 %d median %d p90 %d",
-                s.depthFormat, v.first(), v[v.size / 10], v[v.size / 2], v[v.size * 9 / 10], v.last(),
-                low13[low13.size / 10], low13[low13.size / 2], low13[low13.size * 9 / 10]))
-        }
-        Log.i("TreeDBH", String.format(java.util.Locale.US,
-            "img %dx%d depth %dx%d stride %d nonzero %d | trunk px (%.0f,%.0f) -> tex (%.3f,%.3f) depth %d mm | centre depth %d mm | toTexture %s",
-            s.width, s.height, s.depthWidth, s.depthHeight, s.depthRowStride, nonZero, u, v, tx, ty, s.depthMm(u, v),
-            s.depthMm(s.width / 2f, s.height / 2f), t.joinToString(",") { String.format(java.util.Locale.US, "%.4f", it) }))
+        if (view == null) return Reading(false, "Hold the phone level, trunk through the cross",
+            edges = edges, strip = stripCorners, maskPoints = maskPoints, modelMs = modelMs, fromGround = fromGround)
+        return Reading(true, "", edges, stripCorners, maskPoints, view, modelMs, fromGround)
     }
 
     fun close() = session.close()

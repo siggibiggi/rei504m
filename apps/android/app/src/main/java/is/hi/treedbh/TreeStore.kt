@@ -4,34 +4,34 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import androidx.core.content.FileProvider
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** One saved tree. Both methods are kept, whatever the mode it was saved in. */
+/** One saved tree (walk-around measurement: camera positions and photos, no depth). */
 data class TreeRecord(
     val time: String,
-    val mode: String,
-    val dbhCm: Double,        // the number shown when saving (from the mode)
-    val spreadCm: Double,
-    val distanceM: Double,
-    val frames: Int,
-    val liveDbhCm: Double,    // live depth method
-    val walkDbhCm: Double,    // walk-around method
-    val walkSpanDeg: Double,
-    val walkPlaces: Int,
+    val dbhCm: Double,
+    val fitRmsCm: Double,     // how far the edge lines miss the fitted circle (quality)
+    val distanceM: Double,    // from the last camera place to the trunk centre
+    val places: Int,          // walk-around places used in the circle fit
+    val spanDeg: Double,      // how far around the trunk the photos were taken
     val lat: Double?,
     val lon: Double?,
     val note: String,
     val photo: String,
     val log: String,
+    val capture: String,      // folder with the 7 photos and their cameras (Trees.json), "" if none
 )
 
 /**
- * Saved trees: one photo, one log of every analysed frame (JSON lines) and one line in trees.csv per tree, in the
- * app's own folder on the phone (Android/data/is.hi.treedbh/files/trees, also reachable over USB). Nothing leaves
- * the phone unless shared.
+ * Saved trees, in the app's own folder on the phone (Android/data/is.hi.treedbh/files/trees, also reachable over
+ * USB): one line per tree in trees.csv, one photo, one log of every analysed frame (JSON lines), and a capture
+ * folder in the layout of Orb's datasets (Trees.json + tree_<time>_view_<n>.jpg) so the project's scripts can read
+ * our own real trees. Nothing leaves the phone unless shared.
  */
 class TreeStore(private val context: Context) {
     private val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "trees").apply { mkdirs() }
@@ -44,25 +44,80 @@ class TreeStore(private val context: Context) {
         }
     }
 
-    fun save(r: TreeRecord, photo: Bitmap?, log: List<String>): TreeRecord {
+    /**
+     * Saves one tree. `photos` are the capture photos in the order they were taken (up to 7); `centre` is the fitted
+     * trunk centre (x, z) and `groundY` the ground height (NaN: not found), in ARCore's world (metres, y up).
+     */
+    fun save(r: TreeRecord, photo: Bitmap?, log: List<String>, photos: List<Snapshot>,
+             centre: DoubleArray?, radiusM: Double, groundY: Double): TreeRecord {
         val now = Date()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(now)  // two saves in a second differ
         val photoName = if (photo != null) "tree_$stamp.jpg" else ""
         if (photo != null) File(dir, photoName).outputStream().use { photo.compress(Bitmap.CompressFormat.JPEG, 90, it) }
         val logName = "tree_$stamp.jsonl"
         File(dir, logName).writeText(log.joinToString("\n") + "\n")
+        val captureName = if (photos.isNotEmpty()) "capture_$stamp" else ""
+        if (photos.isNotEmpty()) writeCapture(File(dir, captureName), "tree_$stamp", photos, centre, radiusM, groundY,
+            r.dbhCm, safeNote(r.note))
         val rec = r.copy(
             time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(now),
-            note = safeNote(r.note), photo = photoName, log = logName,
+            note = safeNote(r.note), photo = photoName, log = logName, capture = captureName,
         )
         if (!csv.exists()) csv.writeText(HEADER + "\n")
         csv.appendText(
-            listOf(rec.time, rec.mode, fmt(rec.dbhCm), fmt(rec.spreadCm), fmt(rec.distanceM, 3), rec.frames,
-                fmt(rec.liveDbhCm), fmt(rec.walkDbhCm), fmt(rec.walkSpanDeg, 0), rec.walkPlaces,
-                rec.lat?.let { fmt(it, 6) } ?: "", rec.lon?.let { fmt(it, 6) } ?: "", rec.note, rec.photo, rec.log)
-                .joinToString(",") + "\n"
+            listOf(rec.time, fmt(rec.dbhCm), fmt(rec.fitRmsCm), fmt(rec.distanceM, 3), rec.places, fmt(rec.spanDeg, 0),
+                rec.lat?.let { fmt(it, 6) } ?: "", rec.lon?.let { fmt(it, 6) } ?: "", rec.note, rec.photo, rec.log,
+                rec.capture).joinToString(",") + "\n"
         )
         return rec
+    }
+
+    /**
+     * Trees.json in Orb's layout (one element, the same field names as Orb's Views), with the photos as the camera
+     * stores them. Camera convention (ARCore, different from Orb's, written into the file): the quaternion turns the
+     * camera into the world; the camera looks along its -Z, image x (to the right) is +X, image y (down) is -Y;
+     * world y is up, metres.
+     */
+    private fun writeCapture(folder: File, tree: String, photos: List<Snapshot>, centre: DoubleArray?,
+                             radiusM: Double, groundY: Double, dbhCm: Double, note: String) {
+        val images = File(folder, "images").apply { mkdirs() }
+        val views = JSONArray()
+        photos.forEachIndexed { i, s ->
+            val name = "${tree}_view_$i.jpg"
+            File(images, name).outputStream().use { s.rawBitmap().compress(Bitmap.CompressFormat.JPEG, 95, it) }
+            val (qx, qy, qz, qw) = s.rotation.toList()
+            views.put(JSONObject().apply {
+                put("Image", "images/$name")
+                put("CameraLocation", xyz(s.position[0].toDouble(), s.position[1].toDouble(), s.position[2].toDouble()))
+                put("RotationQuaternionW", qw.toDouble()); put("RotationQuaternionX", qx.toDouble())
+                put("RotationQuaternionY", qy.toDouble()); put("RotationQuaternionZ", qz.toDouble())
+                put("fx", s.lens.fx.toDouble()); put("fy", s.lens.fy.toDouble())
+                put("cx", s.lens.cx.toDouble()); put("cy", s.lens.cy.toDouble())
+                put("ImageWidth", s.width); put("ImageHeight", s.height)
+                put("TimestampNs", s.timestampNs)
+            })
+        }
+        val element = JSONObject().apply {
+            put("Name", tree)
+            put("Species", "")
+            put("Note", note)
+            tapeCm(note)?.let { put("TapeDBHcm", it) }
+            put("AppDBHcm", dbhCm)
+            if (centre != null && !radiusM.isNaN()) put("AppCircle", JSONObject().apply {
+                // the height of the circle is only known when ARCore found the ground (breast height = ground + 1.3 m)
+                if (!groundY.isNaN()) put("Centre", xyz(centre[0], groundY + 1.3, centre[1]))
+                put("CentreX", centre[0]); put("CentreZ", centre[1])
+                put("Radius", radiusM)
+            })
+            if (!groundY.isNaN()) put("GroundY", groundY)
+            put("Views", views)
+        }
+        val root = JSONObject().apply {
+            put("Convention", "ARCore camera pose: quaternion camera-to-world; camera looks along -Z, image x = +X, " +
+                "image y = -Y; world Y up; metres; photos stored as the camera gives them (sideways for an upright phone)")
+            put("Elements", JSONArray().put(element))
+        }
+        File(folder, "Trees.json").writeText(root.toString(2))
     }
 
     fun all(): List<TreeRecord> {
@@ -74,9 +129,9 @@ class TreeStore(private val context: Context) {
             if (p.size < cols.size) return@mapNotNull null
             fun d(k: String) = p[cols.getValue(k)].toDoubleOrNull() ?: Double.NaN
             fun t(k: String) = p[cols.getValue(k)]
-            TreeRecord(t("time"), t("mode"), d("dbh_cm"), d("spread_cm"), d("distance_m"), t("frames").toIntOrNull() ?: 0,
-                d("dbh_live_cm"), d("dbh_walk_cm"), d("walk_span_deg"), t("walk_places").toIntOrNull() ?: 0,
-                t("lat").toDoubleOrNull(), t("lon").toDoubleOrNull(), t("note"), t("photo"), t("log"))
+            TreeRecord(t("time"), d("dbh_cm"), d("fit_rms_cm"), d("distance_m"), t("places").toIntOrNull() ?: 0,
+                d("span_deg"), t("lat").toDoubleOrNull(), t("lon").toDoubleOrNull(), t("note"), t("photo"), t("log"),
+                t("capture"))
         }.reversed()
     }
 
@@ -104,7 +159,14 @@ class TreeStore(private val context: Context) {
     private fun fmt(x: Double, digits: Int = 2) = if (x.isNaN()) "" else String.format(Locale.US, "%.${digits}f", x)
 
     companion object {
-        const val HEADER = "time,mode,dbh_cm,spread_cm,distance_m,frames,dbh_live_cm,dbh_walk_cm,walk_span_deg," +
-            "walk_places,lat,lon,note,photo,log"
+        const val HEADER = "time,dbh_cm,fit_rms_cm,distance_m,places,span_deg,lat,lon,note,photo,log,capture"
+
+        /** Orb's position format: "X=... Y=... Z=..." */
+        fun xyz(x: Double, y: Double, z: Double) = String.format(Locale.US, "X=%.5f Y=%.5f Z=%.5f", x, y, z)
+
+        /** The tape value written in the note ("tape 23.5", cm), if any. */
+        fun tapeCm(note: String): Double? =
+            Regex("tape\\s*([0-9]+(?:[.,][0-9]+)?)", RegexOption.IGNORE_CASE).find(note)
+                ?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
     }
 }

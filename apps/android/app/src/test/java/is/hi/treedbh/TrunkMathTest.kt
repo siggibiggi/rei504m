@@ -191,3 +191,42 @@ class SubPixelTest {
         assertEquals(3, TrunkMath.consistentRuns(runs, 4.0).size)
     }
 }
+
+class CapturePhotosTest {
+    @Test
+    fun sevenPhotosSpreadEvenlyOverTheWalk() {
+        // 31 photos every 3 degrees from 170 to 260 degrees (across the 180 line): pick 7, 15 degrees apart
+        val bearings = (0..30).map { 170.0 + 3 * it }
+        val picks = TrunkMath.spreadPicks(bearings, 7)
+        assertEquals(listOf(0, 5, 10, 15, 20, 25, 30), picks)
+    }
+
+    @Test
+    fun walkAcrossZeroDegreesStaysInWalkingOrder() {
+        val bearings = listOf(350.0, 355.0, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0)
+        val picks = TrunkMath.spreadPicks(bearings, 3)
+        assertEquals(listOf(0, 4, 8), picks)  // 350, 10, 30
+    }
+
+    @Test
+    fun fewerPhotosThanWantedKeepsThemAll() {
+        assertEquals(listOf(0, 1), TrunkMath.spreadPicks(listOf(40.0, 10.0), 7))  // in the order taken
+        assertEquals(emptyList<Int>(), TrunkMath.spreadPicks(emptyList(), 7))
+    }
+
+    @Test
+    fun tapeValueAndOrbPositionFormat() {
+        assertEquals(23.5, TreeStore.tapeCm("Birch, tape 23,5 cm")!!, 1e-9)
+        assertNull(TreeStore.tapeCm("no tape here"))
+        assertEquals("X=1.00000 Y=-0.50000 Z=2.25000", TreeStore.xyz(1.0, -0.5, 2.25))
+    }
+}
+
+class CapturePhotosClockwiseTest {
+    @Test
+    fun clockwiseWalkKeepsTimeOrder() {
+        // walking the other way: bearings fall over time, the photos still come back in the order they were taken
+        val bearings = (0..30).map { 260.0 - 3 * it }
+        assertEquals(listOf(0, 5, 10, 15, 20, 25, 30), TrunkMath.spreadPicks(bearings, 7))
+    }
+}

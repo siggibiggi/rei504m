@@ -1,7 +1,8 @@
 """Field test: the app's DBH against a tape measure.
 
 Reads trees.csv exported from the app; the tape value is taken from the note ("tape 23.5", in cm).
-Prints, for both methods (live depth, walk around), the error against the tape.
+Prints the error against the tape (walk-around method, camera positions and photos, no depth), all trees and by
+how far around the trunk the photos were taken.
 Usage: python tools/field_test.py trees.csv
 """
 import csv
@@ -23,16 +24,18 @@ def main(path):
     tape = {}
     for i, r in enumerate(rows):
         m = re.search(r"tape\s*([0-9]+(?:[.,][0-9]+)?)", r.get("note", ""), re.I)
-        if m:
+        if m and r.get("dbh_cm"):
             tape[i] = float(m.group(1).replace(",", "."))
     print(f"{len(rows)} trees saved, {len(tape)} with a tape value")
-    for key, name in (("dbh_live_cm", "live depth"), ("dbh_walk_cm", "walk around"), ("dbh_cm", "as saved")):
-        errs = [float(rows[i][key]) - t for i, t in tape.items() if rows[i].get(key)]
-        print(f"  {name:12s} {stats(errs)}")
+    errs = {i: float(rows[i]["dbh_cm"]) - t for i, t in tape.items()}
+    print(f"  all            {stats(list(errs.values()))}")
+    for low, high in ((30, 60), (60, 360)):
+        part = [e for i, e in errs.items() if low <= float(rows[i].get("span_deg") or 0) < high]
+        print(f"  {low} to {high} deg  {stats(part)}")
     for i, t in tape.items():
         r = rows[i]
-        print(f"  {r['time']}  tape {t:5.1f}  live {r.get('dbh_live_cm') or '-':>6}  walk {r.get('dbh_walk_cm') or '-':>6}"
-              f"  ({r.get('walk_span_deg') or 0} deg)  {r['note']}")
+        print(f"  {r['time']}  tape {t:5.1f}  app {r['dbh_cm']:>6}  ({r.get('span_deg') or 0} deg, "
+              f"{r.get('places') or 0} places)  {r['note']}")
 
 
 if __name__ == "__main__":

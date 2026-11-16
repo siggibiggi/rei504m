@@ -6,10 +6,10 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * The geometry of one measurement, the same as the project's Python scripts (scripts/real_depth.py,
- * scripts/measure_real.py): the trunk's two edges at breast height in the photo give the angle a it covers;
- * the depth gives the distance s to the front of the trunk; the edges touch the circle, so
- * D = s / (1 - sin(a/2)) is the distance to the trunk centre and DBH = 2 D sin(a/2).
+ * The geometry of a measurement, the same as the project's Python scripts (scripts/mask_geometry.py): the trunk's two
+ * edges at breast height in each photo, with the camera position, give two lines that touch the trunk circle; the
+ * circle fitted to the lines of many photos gives the DBH and the trunk centre. No depth is used.
+ * dbhFromAngle is the one-photo formula for a known distance (the project's known-distance check).
  */
 object TrunkMath {
 
@@ -162,6 +162,31 @@ object TrunkMath {
         var biggestGap = 360 - (s.last() - s.first())
         for (i in 1 until s.size) biggestGap = maxOf(biggestGap, s[i] - s[i - 1])
         return 360 - biggestGap
+    }
+
+    /**
+     * Which n of the photos to keep, spread evenly over the arc walked around the trunk (like Orb's 7 photos per
+     * tree): bearings are the directions (degrees) from the trunk centre to where each photo was taken, in the order
+     * they were taken. Returns the chosen indices in that order (time), all of them if there are n or fewer.
+     */
+    fun spreadPicks(bearings: List<Double>, n: Int): List<Int> {
+        if (bearings.isEmpty() || n <= 0) return emptyList()
+        val b = bearings.map { ((it % 360) + 360) % 360 }
+        // the arc starts just after the biggest gap between neighbouring bearings
+        val s = b.sorted()
+        var start = s.first()
+        var biggestGap = 360 - (s.last() - s.first())
+        for (i in 1 until s.size) if (s[i] - s[i - 1] > biggestGap) { biggestGap = s[i] - s[i - 1]; start = s[i] }
+        val rel = b.map { ((it - start) % 360 + 360) % 360 }
+        val order = rel.indices.sortedBy { rel[it] }
+        if (b.size <= n) return b.indices.toList()
+        val span = 360 - biggestGap
+        val picked = LinkedHashSet<Int>()
+        for (k in 0 until n) {
+            val target = if (n == 1) span / 2 else span * k / (n - 1)
+            order.filter { it !in picked }.minByOrNull { abs(rel[it] - target) }?.let { picked += it }
+        }
+        return picked.sorted()
     }
 
     private fun unit(d: DoubleArray): DoubleArray { val n = sqrt(d[0] * d[0] + d[1] * d[1]); return doubleArrayOf(d[0] / n, d[1] / n) }
