@@ -134,6 +134,21 @@ def test_mask_model_keeps_the_photo_size():
     assert out.shape == (2, 1, 72, 128)
 
 
+def test_light_mask_model_is_smaller_and_keeps_size():
+    full_model = TrunkSegNet(pretrained=False, arch="resnet18")
+    light_model = TrunkSegNet(pretrained=False, arch="light")
+    n_full = sum(p.numel() for p in full_model.parameters())
+    n_light = sum(p.numel() for p in light_model.parameters())
+    assert n_light < 0.25 * n_full  # ~2.8M vs 14.4M parameters
+    out = light_model(torch.randn(2, 3, 72, 32))
+    assert out.shape == (2, 1, 72, 32)
+    light_4ch = TrunkSegNet(pretrained=False, in_channels=4, arch="light").eval()
+    light_4ch.load_weights(light_model.eval().state_dict())
+    x, hint = torch.randn(1, 3, 72, 32), torch.rand(1, 1, 72, 32)
+    with torch.no_grad():
+        assert torch.allclose(light_model(x), light_4ch(torch.cat([x, hint], 1)), atol=1e-5)
+
+
 def test_hint_model_starts_like_the_first_model():
     torch.manual_seed(0)
     first = TrunkSegNet(pretrained=False).eval()
@@ -339,3 +354,29 @@ def test_turned_strips_give_the_same_masks_back(tmp_path):
     small_t, _ = measure.predict(RedIsTrunk(), 0, turn=True, boxes=boxes)
     assert (small == small_t).all()
     assert small[0, 36, 60] and not small[0, 36, 10]  # drawn inside the strip only
+
+
+def test_phone_strip_and_light_model_end_to_end(tmp_path):
+    """US22: train and evaluate the lighter mask model on a breast-height strip, and benchmark speed."""
+    import model_size_speed
+    numbers = numbers_with_every_split()
+    path, _ = make_orb_tar(tmp_path, numbers)
+    pack = tmp_path / "pack"
+    pack_orb.main(["--tar", str(path), "--out", str(pack), "--size", "128", "72", "--workers", "0"])
+    summary = train_seg.main(["--pack", str(pack), "--runs", str(tmp_path / "runs"), "--epochs", "1",
+                              "--batch-size", "4", "--workers", "0", "--allow-cpu", "--no-pretrained",
+                              "--arch", "light", "--strip", "32", "--copy-to", ""])
+    assert summary["arch"] == "light" and summary["strip"] == 32
+    assert summary["numbers"] < 3_500_000
+    assert summary["test_one_stem"]["trees"] == 2
+    run = tmp_path / "runs" / os.listdir(tmp_path / "runs")[0]
+    again = train_seg.main(["--pack", str(pack), "--eval-only", str(run), "--workers", "0", "--allow-cpu",
+                            "--copy-to", ""])
+    assert again["arch"] == "light" and again["strip"] == 32
+
+    speed_out = tmp_path / "speed.json"
+    speed = model_size_speed.main(["--size", "128", "72", "--strip", "32", "--threads", "1",
+                                   "--runs", "2", "--out", str(speed_out)])
+    assert speed_out.exists()
+    assert speed["light_mask_model"]["numbers"] < speed["trunk_mask_model"]["numbers"]
+    assert speed["light_mask_strip"]["strip_width"] == 32
