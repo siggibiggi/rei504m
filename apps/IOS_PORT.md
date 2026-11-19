@@ -5,8 +5,9 @@ plain maths, so most of it ports line by line. The work is in the phone-specific
 and the model runtime. Read `android/README.md` first to see how the app is used.
 
 **No depth (since Orb's reply to our 12 Nov email).** Orb wants the method to use only the camera positions and the
-photos, like Orb Vision. The Android app no longer uses depth or hit tests: walk-around is the only method, so the
-iOS version works on every iPhone, LiDAR or not. The depth and hit-test notes below are kept only as history.
+photos, like Orb Vision. **Do not use depth on iOS either**: no LiDAR, no `sceneDepth`, no raycasts or hit tests for
+the distance. The distance comes only from the walk-around (camera positions + trunk edges, circle fit), so the iOS
+version works on every iPhone and measures the same way as Orb Vision.
 
 ## The files, and what to port
 
@@ -39,9 +40,10 @@ the trunk lies **across** the image: heights run along the image's x, and the tr
 
 1. **Scale** the image so its focal length is `fx = 320` px (what the model was trained on):
    `scale = 320 / fx`, scaled size = `(width * scale, height * scale)`.
-2. **Breast height column**: if a ground plane is known and there is a distance from earlier frames (0.2 to 5 m),
-   `TrunkMath.breastColumn` gives the image column that is 1.3 m above the ground. Otherwise use the image centre
-   column `cx`.
+2. **Breast height column**: once a ground plane is known, `TrunkMath.breastColumn` gives the image column that is
+   1.3 m (setting) above the ground, at the distance of the walk-around circle, or 1 m before the circle exists.
+   Without a ground plane use the image centre column `cx`. While the phone looks down (more than about 45 degrees),
+   do not analyse: only look for the ground.
 3. **Cut the strip**: 96 columns (at the scaled size) centred on that column, the full image height. Nearest-pixel
    sampling, YUV to RGB, normalise, run the model.
 4. **Edges**: for each of the 17 columns in the middle of the strip (48 - 8 to 48 + 8), find the run of trunk
@@ -50,14 +52,8 @@ the trunk lies **across** the image: heights run along the image's x, and the tr
    whose middle is more than 4 px from the median middle (a branch). Need **at least 5** runs.
 5. The two edges = median top and median bottom of the runs. **Angle** `a` between the rays through them
    (`angleBetween`). Reject if `a > 60 degrees` (too close).
-6. *(Removed: the app no longer uses depth.)* **Distance to the trunk front `s`**:
-   - First choice: AR hit tests on screen points between the two edges (at 15% to 85% of the way from one edge to
-     the other). Need at least 2 hits. Reject if they spread more than 25% of their median.
-   - Fallback: the depth map, sampled between the edges, only if it is fresh (< 1 s old) and has data. Reject if
-     the spread (IQR) is more than 15% of the median.
-7. *(Removed with step 6.)* **DBH**: `D = s / (1 - sin(a/2))` (distance to the centre), `DBH = 2 D sin(a/2)`. Reject if DBH > 1.5 m.
-8. **Walk-around** (the method now): every frame gives the two edge rays in world space (`worldRay`), seen from above
-   (x, z only). These go to the circle fit.
+6. **Walk-around** (the only method, no depth): every frame gives the two edge rays in world space (`worldRay`), seen
+   from above (x, z only). These go to the circle fit; the DBH is the circle's diameter.
 
 ## Every frame in the screen code (`MainActivity`)
 
@@ -65,12 +61,13 @@ the trunk lies **across** the image: heights run along the image's x, and the tr
 |---|---|
 | Blurred (walk-around skips the frame) | speed > 0.4 m/s or turn > 40 deg/s or gap > 0.5 s |
 | Walk-around adds a place | after 1 s of stable tracking, edge rays not near vertical, moved >= 3 cm since the last place, max 400 |
-| Circle fit | from 6 places; drop places whose lines miss the circle by > 2 cm, one at a time, keep >= 4 |
+| Circle fit | from 6 places, `fitCircleRobust` (RANSAC): circles from many groups of 4 places, the one most places agree with (lines within 1.5 cm) is fitted again; places after a tracking jump are outvoted |
 | Believable fit | radius 0.5 to 75 cm, every camera at least 10 cm outside the trunk and under 5 m away |
 | Walk-around **done** | span >= 30 degrees around the trunk and >= 8 places used (60 to 90 degrees is best; the bar is full at 90) |
 | Capture photos | keep a frame every 5 cm walked (max 60, thinned to every second when full); on save pick 7 spread evenly over the walked arc (`spreadPicks`) and write `capture_<time>/Trees.json` + images (see `TreeStore.kt`) |
 | Tracking lost | > 150 ms: reset the measurement; message only after 300 ms |
 | Ground plane | a horizontal upward plane at least 0.5 m below the camera |
+| Camera and tracking | fixed focus (autofocus broke the S24's tracking), 30 fps, one update per camera frame; model on 2 threads so the tracking keeps its share of the processor |
 
 ## ARCore to ARKit
 
@@ -80,11 +77,10 @@ the trunk lies **across** the image: heights run along the image's x, and the tr
 | `Camera.getImageIntrinsics()` | `ARCamera.intrinsics` (3 x 3, column-major: fx = `[0][0]`, fy = `[1][1]`, cx = `[2][0]`, cy = `[2][1]`) for `ARCamera.imageResolution` | |
 | `Camera.getPose()` (position + quaternion) | `ARCamera.transform` (4 x 4 matrix; position = last column, rotation = top-left 3 x 3) | Both: camera looks along -Z, image x right = +X, image y down = -Y, world y is up. So `worldRay` and `breastColumn` should work unchanged, but **check it** (test below). |
 | `Camera.getTrackingState()` | `ARCamera.trackingState` (`.normal`, `.limited(reason)`) | |
-| `Frame.hitTest(x, y)` on `DepthPoint` / `Point` | `ARFrame.raycastQuery(from:allowing:alignment:)` with `.estimatedPlane` + `session.raycast`, or the older `ARFrame.hitTest(_:types: .featurePoint)` | Check whether the point is in view or normalised image coordinates. |
-| Depth API (`acquireDepthImage16Bits`, mm, needs `& 0x1fff` on the S24) | `frameSemantics = .sceneDepth` / `.smoothedSceneDepth`: `ARFrame.sceneDepth.depthMap` (Float32 metres, 256 x 192, lined up with `capturedImage`) | **Only on LiDAR iPhones (Pro models).** Not needed any more: the app uses no depth, so every iPhone works. |
 | `transformCoordinates2d(IMAGE_PIXELS -> VIEW)` | `ARFrame.displayTransform(for:viewportSize:)` (normalised image to normalised view) | Needed to draw the edges and strip on the screen. |
 | `Plane`, `HORIZONTAL_UPWARD_FACING` | `ARPlaneAnchor` with `planeDetection = .horizontal` | Ground height = the anchor's `transform.columns.3.y`. |
 | Fused location | Core Location | |
+| (no depth) | Do **not** turn on `frameSemantics = .sceneDepth` or use raycasts for distance | Orb's rule: camera positions and photos only. |
 
 ## Checking the port
 
