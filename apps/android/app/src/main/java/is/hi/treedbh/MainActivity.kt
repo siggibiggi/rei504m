@@ -577,9 +577,11 @@ class MainActivity : ComponentActivity() {
     private fun App() {
         var showTrees by remember { mutableStateOf(false) }
         var detail by remember { mutableStateOf<TreeRecord?>(null) }
+        var orbTest by remember { mutableStateOf(false) }
         when {
+            orbTest -> OrbTestScreen(onBack = { orbTest = false })
             detail != null -> TreeDetail(detail!!, onBack = { detail = null })
-            showTrees -> TreeList(onBack = { showTrees = false }, onOpen = { detail = it })
+            showTrees -> TreeList(onBack = { showTrees = false }, onOpen = { detail = it }, onOrbTest = { orbTest = true })
             else -> MeasureScreen(onTrees = { showTrees = true })
         }
     }
@@ -846,7 +848,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun TreeList(onBack: () -> Unit, onOpen: (TreeRecord) -> Unit) {
+    private fun TreeList(onBack: () -> Unit, onOpen: (TreeRecord) -> Unit, onOrbTest: () -> Unit) {
         val trees = remember { store.all() }
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -872,6 +874,10 @@ class MainActivity : ComponentActivity() {
             Text("${trees.size} trees saved" + if (trees.isNotEmpty()) "   ($good good)" else "", fontSize = 18.sp)
             Text("Tap a tree to see its photos, edit or delete it.", fontSize = 12.sp, color = Color.Gray)
             Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = onOrbTest, modifier = Modifier.fillMaxWidth()) {
+                Text("Test on Orb's real trees (Haukadalur)")
+            }
+            Spacer(Modifier.height(8.dp))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(trees) { t ->
                     Row(Modifier.fillMaxWidth().clickable { onOpen(t) }, verticalAlignment = Alignment.CenterVertically) {
@@ -892,6 +898,76 @@ class MainActivity : ComponentActivity() {
                         }
                         Box(Modifier.background(qualityColor(t.quality), RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 2.dp)) {
                             Text(t.quality, color = Color.White, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Runs the app's own measuring on Orb's real Haukadalur trees and compares with Orb's measured DBH. */
+    @Composable
+    private fun OrbTestScreen(onBack: () -> Unit) {
+        var results by remember { mutableStateOf<List<OrbReplay.TreeResult>>(emptyList()) }
+        var progress by remember { mutableStateOf("") }
+        var running by remember { mutableStateOf(false) }
+        val replay = remember { OrbReplay(this@MainActivity, analyzer) }
+        fun start() {
+            running = true; results = emptyList()
+            worker.execute {
+                try {
+                    replay.run(settings.breastHeight) { i, n, r ->
+                        runOnUiThread { results = results + r; progress = "Tree $i of $n" }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { progress = "Failed: ${e.message}" }
+                }
+                runOnUiThread { running = false }
+            }
+        }
+        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                OutlinedButton(onClick = { if (!running) onBack() }) { Text("Back") }
+                Button(onClick = { start() }, enabled = !running && replay.available()) {
+                    Text(if (results.isEmpty()) "Run the test" else "Run again")
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Orb's real trees, Haukadalur", fontSize = 20.sp)
+            Text("The app's own model and circle fit on Orb's photos and corrected camera positions (no depth), " +
+                "compared with the DBH Orb measured.", fontSize = 12.sp, color = Color.Gray)
+            if (!replay.available()) Text("Orb's test photos are not in this app.", color = Color(0xFFC62828))
+            Spacer(Modifier.height(10.dp))
+            val (n, med, within) = OrbReplay.summary(results)
+            if (n > 0) {
+                Box(Modifier.fillMaxWidth().background(Color(0xFF1B5E20), RoundedCornerShape(12.dp)).padding(14.dp)) {
+                    Column {
+                        Text(String.format(Locale.US, "Median error %.2f cm", med), color = Color.White, fontSize = 26.sp)
+                        Text(String.format(Locale.US, "%.0f%% within 3 cm   ·   %d of %d trees measured", within, n,
+                            results.size), color = Color(0xFFC8E6C9), fontSize = 14.sp)
+                    }
+                }
+            }
+            if (progress.isNotBlank()) Text(progress, fontSize = 13.sp, color = Color.Gray)
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(results.reversed()) { r ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        r.thumb?.let { Image(it.asImageBitmap(), null, Modifier.size(54.dp, 72.dp)) }
+                        Spacer(Modifier.size(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(if (r.appCm.isNaN()) "App: no DBH" else String.format(Locale.US, "App %.1f cm", r.appCm),
+                                fontSize = 18.sp)
+                            Text(String.format(Locale.US, "Orb measured %.1f cm", r.orbCm) +
+                                (if (r.species.isNotBlank()) "   ${r.species}" else ""), fontSize = 13.sp)
+                            if (r.why.isNotBlank()) Text(r.why, fontSize = 11.sp, color = Color.Gray)
+                        }
+                        if (!r.appCm.isNaN()) {
+                            val ok = abs(r.errorCm) <= 3.0
+                            Box(Modifier.background(if (ok) Color(0xFF2E7D32) else Color(0xFFF9A825), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)) {
+                                Text(String.format(Locale.US, "%+.1f", r.errorCm), color = Color.White)
+                            }
                         }
                     }
                 }

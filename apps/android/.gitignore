@@ -16,3 +16,5 @@ local.properties
 # the quick estimate's two big models (100 MB): made by tools/export_distance.py, not kept in git
 app/src/main/assets/trunk_full.onnx
 app/src/main/assets/trunk_distance.onnx
+# Orb's real Haukadalur photos for the in-app test (Orb's data, not in git)
+app/src/main/assets/orb_replay/

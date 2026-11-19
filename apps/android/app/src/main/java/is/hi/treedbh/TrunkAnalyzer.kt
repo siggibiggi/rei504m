@@ -26,6 +26,7 @@ class Snapshot(
     val timestampNs: Long,
     val toView: FloatArray,         // affine map image pixels -> screen pixels: x' = a x + b y + c, y' = d x + e y + f
     val groundY: Double = Double.NaN,   // height of the ground plane ARCore found (NaN: none yet)
+    val argb: IntArray? = null,         // a decoded photo instead of the camera's YUV planes (the Orb test)
 ) {
     companion object {
         fun from(image: Image, intrinsics: CameraIntrinsics, position: FloatArray, rotation: FloatArray,
@@ -46,6 +47,7 @@ class Snapshot(
     }
 
     fun rgb(x: Int, y: Int): Int {
+        argb?.let { return it[y * width + x] }
         val yy = this.y[y * yRowStride + x].toInt() and 0xff
         val i = (y / 2) * uvRowStride + (x / 2) * uvPixelStride
         val uu = (u[i].toInt() and 0xff) - 128
