@@ -105,10 +105,10 @@ class MeasureState {
 
 /** The user's settings, kept between runs. Read on the analysis thread too, so plain volatile fields. */
 class Settings(private val prefs: android.content.SharedPreferences) {
-    @Volatile var breastHeight = prefs.getFloat("breast_height", 1.3f).toDouble()
+    @Volatile var breastHeight = Math.round(prefs.getFloat("breast_height", 1.3f) * 100) / 100.0
     @Volatile var autoSave = prefs.getBoolean("auto_save", false)
     @Volatile var vibrate = prefs.getBoolean("vibrate", true)
-    @Volatile var targetSpan = prefs.getFloat("target_span", 60f).toDouble()
+    @Volatile var targetSpan = Math.round(prefs.getFloat("target_span", 60f)).toDouble()
 
     fun store() = prefs.edit().putFloat("breast_height", breastHeight.toFloat()).putBoolean("auto_save", autoSave)
         .putBoolean("vibrate", vibrate).putFloat("target_span", targetSpan.toFloat()).apply()
@@ -124,6 +124,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var settings: Settings
     @Volatile private var dialogOpen = false                   // no auto-save while the user is typing
     private var targetReached = false                          // buzzed once when the walk reached the target
+    private var autoSaveDone = false                           // an auto-save was started for this tree
+    @Volatile private var dialogFit: TrunkMath.Circle? = null  // the fit shown when the save dialog was opened
     private val worker = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
     private val slow = Executors.newSingleThreadExecutor()     // the quick estimate's two big models (about 1 s)
@@ -152,7 +154,7 @@ class MainActivity : ComponentActivity() {
     private val keyframes = ArrayList<Snapshot>()              // photos kept for the capture, at least KEY_STEP_M apart
     private var lastKeyPos: DoubleArray? = null
     private var keyStep = KEY_STEP_M                           // doubles each time the kept photos are thinned
-    private var lastGoodFit: TrunkMath.Circle? = null          // the last believable fit (a bad frame does not drop it)
+    @Volatile private var lastGoodFit: TrunkMath.Circle? = null // the last believable fit (a bad frame does not drop it)
     private var lastGroundY = Double.NaN
     private var lastWalkPos: DoubleArray? = null
     @Volatile private var distanceHint = Double.NaN            // last trunk distance, to place breast height
@@ -387,13 +389,13 @@ class MainActivity : ComponentActivity() {
         val dbh = fit?.let { 200 * it.r } ?: Double.NaN
         val dist = fit?.let { kotlin.math.hypot(pos[0] - it.cx, pos[1] - it.cz) } ?: Double.NaN
         val target = settings.targetSpan
-        if (locked && span >= target && !targetReached) {
-            targetReached = true
-            buzz(120)
-            // auto-save: only a good walk (the target reached, a tight fit, the ground known), never while typing
-            if (settings.autoSave && fit!!.rmsCm <= 1.5 && !lastGroundY.isNaN()) runOnUiThread {
-                if (!state.saving && !dialogOpen) saveTree("", "", Double.NaN, auto = true)
-            }
+        if (locked && span >= target && !targetReached) { targetReached = true; buzz(120) }
+        // auto-save: only a good walk (the target reached, a tight fit as for "Good", the ground known), never while
+        // typing; tried on every frame until it starts once for this tree
+        if (settings.autoSave && !autoSaveDone && locked && span >= target && fit!!.rmsCm <= 1.0 &&
+            !lastGroundY.isNaN() && !dialogOpen) {
+            autoSaveDone = true
+            runOnUiThread { if (!state.saving && !dialogOpen) saveTree("", "", Double.NaN, auto = true) else autoSaveDone = false }
         }
         // breast height needs the trunk's distance: the walk-around circle once there is one, else the quick estimate
         // (the quick estimate only within the distances its model was trained on, 0.2 to 1.3 m)
@@ -485,7 +487,7 @@ class MainActivity : ComponentActivity() {
         worker.execute {
             walkViews.clear(); lastWalkPos = null; frameLog.clear(); distanceHint = Double.NaN
             keyframes.clear(); lastKeyPos = null; keyStep = KEY_STEP_M; lastGoodFit = null; lastGroundY = Double.NaN
-            targetReached = false
+            targetReached = false; autoSaveDone = false
             quickGeneration++; quickDist = Double.NaN; quickDbh = Double.NaN
             try {  // on the slow thread, after any estimate still running, so its values cannot survive the reset
                 slow.execute { quick.clear(); quickDist = Double.NaN; quickDbh = Double.NaN }
@@ -524,13 +526,18 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {}
     }
 
-    private fun saveTree(note: String, species: String, tapeCm: Double, auto: Boolean = false) {
-        if (state.dbhCm.isNaN() || state.saving) return
+    /** Starts saving; false (with a message) if there is no measurement any more, e.g. after a tracking loss. */
+    private fun saveTree(note: String, species: String, tapeCm: Double, auto: Boolean = false): Boolean {
+        val chosen = if (auto) lastGoodFit else dialogFit ?: lastGoodFit
+        if (chosen == null || state.saving) {
+            if (!auto) Toast.makeText(this, "The measurement was reset (tracking lost): walk again, then save",
+                Toast.LENGTH_LONG).show()
+            return false
+        }
         state.saving = true
         val loc = lastLocation()
         worker.execute {  // the fit, the frame log, the walk-around lines and the kept photos belong to this thread
-            val fit = lastGoodFit
-            if (fit == null) { runOnUiThread { state.saving = false }; return@execute }
+            val fit = chosen
             val dbh = 200 * fit.r  // every saved number comes from this one fit
             val dist = lastWalkPos?.let { kotlin.math.hypot(it[0] - fit.cx, it[1] - fit.cz) } ?: Double.NaN
             val rec = TreeRecord(
@@ -563,6 +570,7 @@ class MainActivity : ComponentActivity() {
             }
             resetMeasurement()  // the next tree starts from nothing
         }
+        return true
     }
 
     @Composable
@@ -680,7 +688,10 @@ class MainActivity : ComponentActivity() {
                          else "\nBreast height: photo centre until the ground is found"),
                     color = Color(0xFFDDDDDD), fontSize = 13.sp,
                 )
-                if (state.autoSaved.isNotBlank()) Text(state.autoSaved, color = Color(0xFF00E676), fontSize = 13.sp)
+                if (state.autoSaved.isNotBlank()) {
+                    Text(state.autoSaved, color = Color(0xFF00E676), fontSize = 13.sp)
+                    androidx.compose.runtime.LaunchedEffect(state.autoSaved) { kotlinx.coroutines.delay(5000); state.autoSaved = "" }
+                }
                 Row {
                     TextButton(onClick = { help = true }) { Text("Help", color = Color(0xFFBBDEFB)) }
                     TextButton(onClick = { showSettings = true }) { Text("Settings", color = Color(0xFFBBDEFB)) }
@@ -699,7 +710,8 @@ class MainActivity : ComponentActivity() {
                     val pad = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     val light = Modifier.background(Color(0xCCFFFFFF), RoundedCornerShape(24.dp))
                     OutlinedButton(onClick = onTrees, modifier = light, contentPadding = pad) { Text("Trees", fontSize = 14.sp) }
-                    Button(onClick = { askNote = true; dialogOpen = true }, enabled = !state.dbhCm.isNaN() && !state.saving,
+                    Button(onClick = { dialogFit = lastGoodFit; askNote = true; dialogOpen = true },
+                        enabled = !state.dbhCm.isNaN() && !state.saving,
                         contentPadding = pad, colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                             disabledContainerColor = Color(0xCC555555), disabledContentColor = Color(0xFFCCCCCC))) {
                         Text(if (state.locked) "Save tree" else "Save anyway", fontSize = 14.sp)
@@ -734,7 +746,7 @@ class MainActivity : ComponentActivity() {
             )
         }
         if (showSettings) SettingsDialog(onClose = { showSettings = false })
-        if (askNote) SaveDialog(onClose = { askNote = false; dialogOpen = false })
+        if (askNote) SaveDialog(onClose = { askNote = false; dialogOpen = false; dialogFit = null })
     }
 
     @Composable
@@ -744,7 +756,7 @@ class MainActivity : ComponentActivity() {
         var note by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = onClose,
-            title = { Text(String.format(Locale.US, "Save tree: %.1f cm", state.dbhCm)) },
+            title = { Text(String.format(Locale.US, "Save tree: %.1f cm", 200 * (dialogFit?.r ?: state.dbhCm / 200))) },
             text = {
                 Column {
                     OutlinedTextField(tape, { tape = it }, label = { Text("Tape DBH in cm (optional)") }, singleLine = true,
@@ -757,7 +769,12 @@ class MainActivity : ComponentActivity() {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { saveTree(note, species, TreeStore.parseNumber(tape)); onClose() }) { Text("Save") }
+                TextButton(onClick = {
+                    val tp = TreeStore.parseNumber(tape)
+                    if (tape.isNotBlank() && tp.isNaN())
+                        Toast.makeText(this@MainActivity, "The tape value is not a number", Toast.LENGTH_SHORT).show()
+                    else if (saveTree(note, species, tp)) onClose()
+                }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
         )
@@ -858,12 +875,14 @@ class MainActivity : ComponentActivity() {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(trees) { t ->
                     Row(Modifier.fillMaxWidth().clickable { onOpen(t) }, verticalAlignment = Alignment.CenterVertically) {
-                        val bmp = remember(t.photo) {
-                            store.photoFile(t.photo)?.let { f ->
-                                BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = 8 })
+                        val bmp by androidx.compose.runtime.produceState<ImageBitmap?>(null, t.photo) {
+                            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                store.photoFile(t.photo)?.let { f ->
+                                    BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap()
+                                }
                             }
                         }
-                        if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.size(64.dp, 80.dp))
+                        bmp?.let { Image(it, null, Modifier.size(64.dp, 80.dp)) }
                         Spacer(Modifier.size(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(String.format(Locale.US, "DBH %.1f cm", t.dbhCm) +
@@ -887,19 +906,21 @@ class MainActivity : ComponentActivity() {
         var species by remember { mutableStateOf(t0.species) }
         var note by remember { mutableStateOf(t0.note) }
         var confirmDelete by remember { mutableStateOf(false) }
-        val photos = remember(t0.log) {
-            store.capturePhotos(t0).mapNotNull { f ->
-                try {
-                    val b = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = 4 }) ?: return@mapNotNull null
-                    // the capture photos are stored as the camera gives them (sideways): turn them upright to show
-                    Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { postRotate(90f) }, true).asImageBitmap()
-                } catch (e: Exception) { null }
+        val photos by androidx.compose.runtime.produceState(emptyList<ImageBitmap>(), t0.log) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                store.capturePhotos(t0).mapNotNull { f ->
+                    try {
+                        val b = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = 2 }) ?: return@mapNotNull null
+                        // the capture photos are stored as the camera gives them (sideways): turn them upright to show
+                        Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { postRotate(90f) }, true).asImageBitmap()
+                    } catch (e: Exception) { null }
+                }
             }
         }
         LazyColumn(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    OutlinedButton(onClick = onBack) { Text("Back") }
+                    OutlinedButton(onClick = { worker.execute { runOnUiThread(onBack) } }) { Text("Back") }
                     Button(onClick = {
                         worker.execute {
                             val i = try { store.shareZipIntent(t) } catch (e: Exception) { null }
@@ -944,6 +965,10 @@ class MainActivity : ComponentActivity() {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
                         val tp = TreeStore.parseNumber(tape)
+                        if (tape.isNotBlank() && tp.isNaN()) {
+                            Toast.makeText(this@MainActivity, "The tape value is not a number", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
                         worker.execute { store.update(t.log, note, species, tp) }
                         t = t.copy(note = TreeStore.safe(note), species = TreeStore.safe(species), tapeCm = tp)
                         Toast.makeText(this@MainActivity, "Saved", Toast.LENGTH_SHORT).show()
@@ -959,8 +984,8 @@ class MainActivity : ComponentActivity() {
                 text = { Text("Its line, photo, log and the 7 photos are removed from the phone. This cannot be undone.") },
                 confirmButton = {
                     TextButton(onClick = {
-                        worker.execute { store.delete(t.log) }
-                        confirmDelete = false; onBack()
+                        confirmDelete = false
+                        worker.execute { store.delete(t.log); runOnUiThread(onBack) }
                     }) { Text("Delete", color = Color(0xFFC62828)) }
                 },
                 dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },

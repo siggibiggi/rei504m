@@ -56,9 +56,12 @@ class TreeStore(private val context: Context) {
     private val csv = File(dir, "trees.csv")
 
     init {
-        // a trees.csv from an older version of the app keeps its own name, so nothing is lost
+        // a trees.csv from an older version of the app: its trees are carried over to the new columns (columns are
+        // read by name), and the old file is kept as a copy
         if (csv.exists() && csv.useLines { it.firstOrNull() } != HEADER) {
-            csv.renameTo(File(dir, "trees_old_${System.currentTimeMillis()}.csv"))
+            val old = File(dir, "trees_old_${System.currentTimeMillis()}.csv")
+            csv.copyTo(old)
+            rewrite(parse(old).reversed())
         }
     }
 
@@ -177,9 +180,13 @@ class TreeStore(private val context: Context) {
         File(folder, "Trees.json").writeText(root.toString(2))
     }
 
-    fun all(): List<TreeRecord> {
-        if (!csv.exists()) return emptyList()
-        val lines = csv.readLines()
+    fun all(): List<TreeRecord> = parse(csv)
+
+    /** The trees of a trees.csv, newest first; columns are found by name, so older files read too. */
+    private fun parse(file: File): List<TreeRecord> {
+        if (!file.exists()) return emptyList()
+        val lines = file.readLines()
+        if (lines.isEmpty()) return emptyList()
         val cols = lines.first().split(",").withIndex().associate { it.value to it.index }
         return lines.drop(1).filter { it.isNotBlank() }.mapNotNull { line ->
             val p = line.split(",")
@@ -213,7 +220,7 @@ class TreeStore(private val context: Context) {
         val trees = all()
         if (trees.isEmpty()) return null
         val out = File(File(context.getExternalFilesDir(null) ?: context.filesDir, "trees"), "export").apply { mkdirs() }
-        out.listFiles()?.forEach { it.delete() }
+        out.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 3_600_000L }?.forEach { it.delete() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
         val zip = File(out, if (only == null) "treedbh_all_$stamp.zip" else "treedbh_${only.log.removeSuffix(".jsonl")}.zip")
         ZipOutputStream(zip.outputStream().buffered()).use { z ->
