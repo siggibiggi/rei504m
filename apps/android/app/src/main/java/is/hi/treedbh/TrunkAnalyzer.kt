@@ -67,6 +67,16 @@ class Snapshot(
         return Bitmap.createBitmap(px, width, height, Bitmap.Config.ARGB_8888)
     }
 
+    /** A small upright copy (about `side` px on the long side), for the strip of kept photos on screen. */
+    fun thumbnail(side: Int = 120): Bitmap {
+        val step = maxOf(1, maxOf(width, height) / side)
+        val w = width / step; val h = height / step
+        val px = IntArray(w * h)
+        for (yy in 0 until h) for (xx in 0 until w) px[yy * w + xx] = rgb(xx * step, yy * step)
+        val raw = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(raw, 0, 0, w, h, Matrix().apply { postRotate(90f) }, true)
+    }
+
     /** The photo turned upright, for the tree list. */
     fun uprightBitmap(): Bitmap {
         val raw = rawBitmap()
@@ -102,8 +112,13 @@ class TrunkAnalyzer(context: Context) {
         }
     }
 
-    /** distanceHint: the trunk's horizontal distance from the last measurements (m), to find breast height. */
-    fun analyze(s: Snapshot, distanceHint: Double = Double.NaN): Reading {
+    /**
+     * distanceHint: the trunk's horizontal distance from the last measurements (m), to find breast height; before
+     * there is one, the distance the user is asked to stand at (1 m). breastHeight: metres above the ground.
+     * On Orb's real Haukadalur trees the strip at breast height gave 1.77 cm median (75% within 3 cm), the strip at
+     * the photo centre gave no DBH for 32 of 47 trees: placing the strip from the ground matters.
+     */
+    fun analyze(s: Snapshot, distanceHint: Double = Double.NaN, breastHeight: Double = 1.3): Reading {
         val t0 = System.nanoTime()
         val scale = TRAINED_FX / s.lens.fx
         val scaledW = (s.width * scale).roundToInt()
@@ -111,8 +126,9 @@ class TrunkAnalyzer(context: Context) {
         // breast height: 1.3 m above the ground plane when ARCore has found it and the distance is known, else the
         // photo's centre column (the phone held at chest height, looking straight ahead). The camera stores portrait
         // photos sideways, so the trunk lies across the photo and heights run along the image's x.
-        val breastU = if (!s.groundY.isNaN() && distanceHint.isFinite() && distanceHint in 0.2..5.0)
-            TrunkMath.breastColumn(s.lens, s.rotation, s.position, s.groundY, distanceHint) else null
+        val dist = if (distanceHint.isFinite() && distanceHint in 0.2..5.0) distanceHint else ASSUMED_DISTANCE_M
+        val breastU = if (!s.groundY.isNaN())
+            TrunkMath.breastColumn(s.lens, s.rotation, s.position, s.groundY, dist, breastHeight) else null
         val fromGround = breastU != null && breastU * scale in (STRIP / 2f)..(scaledW - STRIP / 2f)
         val centreU = if (fromGround) breastU!! else s.lens.cx
         val c0 = ((centreU * scale).roundToInt() - STRIP / 2).coerceIn(0, scaledW - STRIP)
@@ -184,6 +200,7 @@ class TrunkAnalyzer(context: Context) {
         const val MODEL = "trunk_strip_light.onnx"
         const val STRIP = 96            // width of the breast-height strip at the model's scale (px)
         const val TRAINED_FX = 320f     // focal length of the training photos at 640 x 360 (px)
+        const val ASSUMED_DISTANCE_M = 1.0  // until the walk-around knows the distance: the user stands about 1 m away
         private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
         private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
     }

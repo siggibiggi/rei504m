@@ -10,6 +10,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /** One saved tree (walk-around measurement: camera positions and photos, no depth). */
 data class TreeRecord(
@@ -24,9 +26,24 @@ data class TreeRecord(
     val lon: Double?,
     val note: String,
     val photo: String,
-    val log: String,
+    val log: String,          // the frame log's file name: also the tree's id
     val capture: String,      // folder with the 7 photos and their cameras (Trees.json), "" if none
-)
+    val species: String = "",
+    val tapeCm: Double = Double.NaN,      // the user's tape value (DBH in cm), NaN if none
+    val breastHeightM: Double = 1.3,
+    val groundFound: Boolean = false,     // breast height placed from the ground (else the photo centre)
+) {
+    /** Good: walked 60 degrees or more with a tight fit; OK: 30 degrees or more; Check: anything less. */
+    val quality: String get() = qualityOf(spanDeg, fitRmsCm, groundFound)
+
+    companion object {
+        fun qualityOf(spanDeg: Double, rmsCm: Double, groundFound: Boolean): String = when {
+            spanDeg.isNaN() || spanDeg < 30 -> "Check"
+            spanDeg >= 60 && !rmsCm.isNaN() && rmsCm <= 1.0 && groundFound -> "Good"
+            else -> "OK"
+        }
+    }
+}
 
 /**
  * Saved trees, in the app's own folder on the phone (Android/data/is.hi.treedbh/files/trees, also reachable over
@@ -49,6 +66,7 @@ class TreeStore(private val context: Context) {
      * Saves one tree. `photos` are the capture photos in the order they were taken (up to 7); `centre` is the fitted
      * trunk centre (x, z) and `groundY` the ground height (NaN: not found), in ARCore's world (metres, y up).
      */
+    @Synchronized
     fun save(r: TreeRecord, photo: Bitmap?, log: List<String>, photos: List<Snapshot>,
              centre: DoubleArray?, radiusM: Double, groundY: Double): TreeRecord {
         val now = Date()
@@ -58,21 +76,56 @@ class TreeStore(private val context: Context) {
         val logName = "tree_$stamp.jsonl"
         File(dir, logName).writeText(log.joinToString("\n") + "\n")
         val captureName = if (photos.isNotEmpty()) "capture_$stamp" else ""
-        if (photos.isNotEmpty()) writeCapture(File(dir, captureName), "tree_$stamp", photos, centre, radiusM, groundY,
-            r.dbhCm, r.quickDbhCm, safeNote(r.note))
-        val rec = r.copy(
+        val clean = r.copy(note = safe(r.note), species = safe(r.species))
+        if (photos.isNotEmpty()) writeCapture(File(dir, captureName), "tree_$stamp", photos, centre, radiusM, groundY, clean)
+        val rec = clean.copy(
             time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(now),
-            note = safeNote(r.note), photo = photoName, log = logName, capture = captureName,
+            photo = photoName, log = logName, capture = captureName,
         )
         if (!csv.exists()) csv.writeText(HEADER + "\n")
-        csv.appendText(
-            listOf(rec.time, fmt(rec.dbhCm), fmt(rec.fitRmsCm), fmt(rec.distanceM, 3), rec.places, fmt(rec.spanDeg, 0),
-                fmt(rec.quickDbhCm),
-                rec.lat?.let { fmt(it, 6) } ?: "", rec.lon?.let { fmt(it, 6) } ?: "", rec.note, rec.photo, rec.log,
-                rec.capture).joinToString(",") + "\n"
-        )
+        csv.appendText(line(rec) + "\n")
         return rec
     }
+
+    /** Changes the note, species and tape value of a saved tree (in trees.csv and its Trees.json). */
+    @Synchronized
+    fun update(id: String, note: String, species: String, tapeCm: Double) {
+        val trees = all().reversed().map {
+            if (it.log == id) it.copy(note = safe(note), species = safe(species), tapeCm = tapeCm) else it
+        }
+        rewrite(trees)
+        trees.firstOrNull { it.log == id }?.takeIf { it.capture.isNotBlank() }?.let { t ->
+            val f = File(File(dir, t.capture), "Trees.json")
+            if (f.exists()) try {
+                val root = JSONObject(f.readText())
+                val el = root.getJSONArray("Elements").getJSONObject(0)
+                el.put("Note", t.note); el.put("Species", t.species)
+                if (t.tapeCm.isNaN()) el.remove("TapeDBHcm") else el.put("TapeDBHcm", t.tapeCm)
+                f.writeText(root.toString(2))
+            } catch (e: Exception) {}
+        }
+    }
+
+    /** Deletes a saved tree: its line in trees.csv, its photo, log and capture folder. */
+    @Synchronized
+    fun delete(id: String) {
+        val trees = all().reversed()
+        val gone = trees.firstOrNull { it.log == id } ?: return
+        rewrite(trees.filter { it.log != id })
+        listOf(gone.photo, gone.log).filter { it.isNotBlank() }.forEach { File(dir, it).delete() }
+        if (gone.capture.isNotBlank()) File(dir, gone.capture).deleteRecursively()
+    }
+
+    private fun rewrite(trees: List<TreeRecord>) {
+        val tmp = File(dir, "trees.csv.tmp")
+        tmp.writeText(HEADER + "\n" + trees.joinToString("") { line(it) + "\n" })
+        if (!tmp.renameTo(csv)) { csv.delete(); tmp.renameTo(csv) }
+    }
+
+    private fun line(t: TreeRecord) = listOf(t.time, fmt(t.dbhCm), fmt(t.fitRmsCm), fmt(t.distanceM, 3), t.places,
+        fmt(t.spanDeg, 0), fmt(t.quickDbhCm), t.lat?.let { fmt(it, 6) } ?: "", t.lon?.let { fmt(it, 6) } ?: "",
+        t.species, fmt(t.tapeCm), fmt(t.breastHeightM), if (t.groundFound) "1" else "0", t.quality,
+        t.note, t.photo, t.log, t.capture).joinToString(",")
 
     /**
      * Trees.json in Orb's layout (one element, the same field names as Orb's Views), with the photos as the camera
@@ -81,7 +134,7 @@ class TreeStore(private val context: Context) {
      * world y is up, metres.
      */
     private fun writeCapture(folder: File, tree: String, photos: List<Snapshot>, centre: DoubleArray?,
-                             radiusM: Double, groundY: Double, dbhCm: Double, quickDbhCm: Double, note: String) {
+                             radiusM: Double, groundY: Double, r: TreeRecord) {
         val images = File(folder, "images").apply { mkdirs() }
         val views = JSONArray()
         photos.forEachIndexed { i, s ->
@@ -101,14 +154,15 @@ class TreeStore(private val context: Context) {
         }
         val element = JSONObject().apply {
             put("Name", tree)
-            put("Species", "")
-            put("Note", note)
-            tapeCm(note)?.let { put("TapeDBHcm", it) }
-            put("AppDBHcm", dbhCm)
-            if (!quickDbhCm.isNaN()) put("QuickDBHcm", quickDbhCm)
+            put("Species", r.species)
+            put("Note", r.note)
+            if (!r.tapeCm.isNaN()) put("TapeDBHcm", r.tapeCm)
+            put("AppDBHcm", r.dbhCm)
+            put("BreastHeightM", r.breastHeightM)
+            if (!r.quickDbhCm.isNaN()) put("QuickDBHcm", r.quickDbhCm)
             if (centre != null && !radiusM.isNaN()) put("AppCircle", JSONObject().apply {
-                // the height of the circle is only known when ARCore found the ground (breast height = ground + 1.3 m)
-                if (!groundY.isNaN()) put("Centre", xyz(centre[0], groundY + 1.3, centre[1]))
+                // the height of the circle is only known when ARCore found the ground
+                if (!groundY.isNaN()) put("Centre", xyz(centre[0], groundY + r.breastHeightM, centre[1]))
                 put("CentreX", centre[0]); put("CentreZ", centre[1])
                 put("Radius", radiusM)
             })
@@ -133,36 +187,67 @@ class TreeStore(private val context: Context) {
             fun t(k: String) = cols[k]?.let { p[it] } ?: ""  // a column an older file lacks reads as empty
             fun d(k: String) = t(k).toDoubleOrNull() ?: Double.NaN
             TreeRecord(t("time"), d("dbh_cm"), d("fit_rms_cm"), d("distance_m"), t("places").toIntOrNull() ?: 0,
-                d("span_deg"), d("quick_dbh_cm"), t("lat").toDoubleOrNull(), t("lon").toDoubleOrNull(), t("note"), t("photo"), t("log"),
-                t("capture"))
+                d("span_deg"), d("quick_dbh_cm"), t("lat").toDoubleOrNull(), t("lon").toDoubleOrNull(), t("note"),
+                t("photo"), t("log"), t("capture"), t("species"), d("tape_cm"),
+                t("breast_height_m").toDoubleOrNull() ?: 1.3, t("ground_found") == "1")
         }.reversed()
     }
 
     fun photoFile(name: String): File? = if (name.isBlank()) null else File(dir, name).takeIf { it.exists() }
 
+    /** The capture photos of a tree, in the order they were taken. */
+    fun capturePhotos(t: TreeRecord): List<File> =
+        if (t.capture.isBlank()) emptyList()
+        else File(File(dir, t.capture), "images").listFiles()?.filter { it.extension == "jpg" }
+            ?.sortedBy { it.name.substringAfterLast("_view_").substringBefore(".").toIntOrNull() ?: 0 } ?: emptyList()
+
     /** A share sheet for trees.csv (email, Drive, ...). */
-    fun shareCsvIntent(): Intent? {
-        if (!csv.exists()) return null
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", csv)
-        return Intent.createChooser(
-            Intent(Intent.ACTION_SEND).apply {
-                type = "text/csv"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }, "Export trees.csv"
-        )
+    fun shareCsvIntent(): Intent? = if (!csv.exists()) null else share(csv, "text/csv", "Export trees.csv")
+
+    /**
+     * Everything in one zip (trees.csv, photos, frame logs and the capture folders in Orb's layout), or only one tree
+     * when `only` is given. Made in the app's cache, shared with the share sheet.
+     */
+    @Synchronized
+    fun shareZipIntent(only: TreeRecord? = null): Intent? {
+        val trees = all()
+        if (trees.isEmpty()) return null
+        val out = File(File(context.getExternalFilesDir(null) ?: context.filesDir, "trees"), "export").apply { mkdirs() }
+        out.listFiles()?.forEach { it.delete() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+        val zip = File(out, if (only == null) "treedbh_all_$stamp.zip" else "treedbh_${only.log.removeSuffix(".jsonl")}.zip")
+        ZipOutputStream(zip.outputStream().buffered()).use { z ->
+            fun add(f: File, name: String) {
+                if (f.isDirectory) f.listFiles()?.forEach { add(it, "$name/${it.name}") }
+                else if (f.exists()) { z.putNextEntry(ZipEntry(name)); f.inputStream().use { it.copyTo(z) }; z.closeEntry() }
+            }
+            val pick = if (only == null) trees else trees.filter { it.log == only.log }
+            if (only == null) add(csv, "trees.csv")
+            else { z.putNextEntry(ZipEntry("tree.csv")); z.write((HEADER + "\n" + line(only) + "\n").toByteArray()); z.closeEntry() }
+            for (t in pick) {
+                listOf(t.photo, t.log).filter { it.isNotBlank() }.forEach { add(File(dir, it), it) }
+                if (t.capture.isNotBlank()) add(File(dir, t.capture), t.capture)
+            }
+        }
+        return share(zip, "application/zip", if (only == null) "Export all trees" else "Share this tree")
     }
 
-    /** One CSV field: no commas or line breaks, and no leading = + - @ (spreadsheets would run it as a formula). */
-    private fun safeNote(n: String): String {
-        val t = n.replace(",", ";").replace("\r", " ").replace("\n", " ").trim()
-        return if (t.isNotEmpty() && t[0] in "=+-@") "'$t" else t
+    private fun share(f: File, type: String, title: String): Intent {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", f)
+        return Intent.createChooser(
+            Intent(Intent.ACTION_SEND).apply {
+                this.type = type
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }, title
+        )
     }
 
     private fun fmt(x: Double, digits: Int = 2) = if (x.isNaN()) "" else String.format(Locale.US, "%.${digits}f", x)
 
     companion object {
-        const val HEADER = "time,dbh_cm,fit_rms_cm,distance_m,places,span_deg,quick_dbh_cm,lat,lon,note,photo,log,capture"
+        const val HEADER = "time,dbh_cm,fit_rms_cm,distance_m,places,span_deg,quick_dbh_cm,lat,lon,species,tape_cm," +
+            "breast_height_m,ground_found,quality,note,photo,log,capture"
 
         /** Orb's position format: "X=... Y=... Z=..." */
         fun xyz(x: Double, y: Double, z: Double) = String.format(Locale.US, "X=%.5f Y=%.5f Z=%.5f", x, y, z)
@@ -171,5 +256,14 @@ class TreeStore(private val context: Context) {
         fun tapeCm(note: String): Double? =
             Regex("tape\\s*([0-9]+(?:[.,][0-9]+)?)", RegexOption.IGNORE_CASE).find(note)
                 ?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull()
+
+        /** A number typed by the user ("23,5" or "23.5"); NaN if empty or not a number. */
+        fun parseNumber(s: String): Double = s.trim().replace(",", ".").toDoubleOrNull() ?: Double.NaN
+
+        /** One CSV field: no commas or line breaks, and no leading = + - @ (spreadsheets would run it as a formula). */
+        fun safe(n: String): String {
+            val t = n.replace(",", ";").replace("\r", " ").replace("\n", " ").trim()
+            return if (t.isNotEmpty() && t[0] in "=+-@") "'$t" else t
+        }
     }
 }

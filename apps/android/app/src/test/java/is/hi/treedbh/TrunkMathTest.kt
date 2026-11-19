@@ -269,3 +269,23 @@ class RobustFitTest {
         assertEquals(20, robust.used)
     }
 }
+
+class TreeQualityTest {
+    @Test
+    fun qualityFollowsTheWalkTheFitAndTheGround() {
+        assertEquals("Good", TreeRecord.qualityOf(70.0, 0.6, true))
+        assertEquals("OK", TreeRecord.qualityOf(70.0, 0.6, false))   // breast height not from the ground
+        assertEquals("OK", TreeRecord.qualityOf(40.0, 0.4, true))
+        assertEquals("OK", TreeRecord.qualityOf(80.0, 2.0, true))     // loose fit
+        assertEquals("Check", TreeRecord.qualityOf(20.0, 0.3, true))
+        assertEquals("Check", TreeRecord.qualityOf(Double.NaN, 0.3, true))
+    }
+
+    @Test
+    fun typedNumbersAndSafeText() {
+        assertEquals(23.5, TreeStore.parseNumber(" 23,5 "), 1e-9)
+        assertEquals(true, TreeStore.parseNumber("").isNaN())
+        assertEquals("Birch; tall", TreeStore.safe("Birch, tall"))
+        assertEquals("'=1+1", TreeStore.safe("=1+1"))
+    }
+}

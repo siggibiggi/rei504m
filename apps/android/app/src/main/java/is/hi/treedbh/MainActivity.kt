@@ -15,6 +15,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import android.graphics.Bitmap
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -94,6 +98,20 @@ class MeasureState {
     var quickDbhCm by mutableStateOf(Double.NaN)       // quick one-photo estimate (distance model), median of the last 5
     var quickDistM by mutableStateOf(Double.NaN)
     var quickStatus by mutableStateOf("Quick estimate: loading the models ...")
+    var groundFound by mutableStateOf(false)          // ARCore has found the ground: breast height is placed from it
+    var thumbs by mutableStateOf<List<ImageBitmap>>(emptyList())  // the last photos kept (newest last)
+    var autoSaved by mutableStateOf("")                // the last auto-saved tree, shown for a moment
+}
+
+/** The user's settings, kept between runs. Read on the analysis thread too, so plain volatile fields. */
+class Settings(private val prefs: android.content.SharedPreferences) {
+    @Volatile var breastHeight = prefs.getFloat("breast_height", 1.3f).toDouble()
+    @Volatile var autoSave = prefs.getBoolean("auto_save", false)
+    @Volatile var vibrate = prefs.getBoolean("vibrate", true)
+    @Volatile var targetSpan = prefs.getFloat("target_span", 60f).toDouble()
+
+    fun store() = prefs.edit().putFloat("breast_height", breastHeight.toFloat()).putBoolean("auto_save", autoSave)
+        .putBoolean("vibrate", vibrate).putFloat("target_span", targetSpan.toFloat()).apply()
 }
 
 class MainActivity : ComponentActivity() {
@@ -103,6 +121,9 @@ class MainActivity : ComponentActivity() {
     private val background = BackgroundRenderer()
     private lateinit var analyzer: TrunkAnalyzer
     private lateinit var store: TreeStore
+    private lateinit var settings: Settings
+    @Volatile private var dialogOpen = false                   // no auto-save while the user is typing
+    private var targetReached = false                          // buzzed once when the walk reached the target
     private val worker = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
     private val slow = Executors.newSingleThreadExecutor()     // the quick estimate's two big models (about 1 s)
@@ -147,6 +168,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)  // no sleep while measuring
         analyzer = TrunkAnalyzer(this)
         store = TreeStore(this)
+        settings = Settings(getSharedPreferences("treedbh", MODE_PRIVATE))
         slow.execute {
             val e = try { DistanceEstimator.create(this) } catch (e: Throwable) { null }  // also out of memory
             estimator = e
@@ -300,7 +322,7 @@ class MainActivity : ComponentActivity() {
             busy.set(true)
             worker.execute {
                 try {
-                    val reading = analyzer.analyze(snap, distanceHint)
+                    val reading = analyzer.analyze(snap, distanceHint, settings.breastHeight)
                     lastSnapshot = snap
                     track(snap, reading)
                 } catch (e: Exception) {
@@ -342,6 +364,10 @@ class MainActivity : ComponentActivity() {
         val movedKey = lastKeyPos?.let { kotlin.math.hypot(pos[0] - it[0], pos[1] - it[1]) } ?: Double.MAX_VALUE
         if (usable && movedKey >= keyStep) {
             keyframes += s; lastKeyPos = pos
+            // a photo was caught: show it in the strip and give a short buzz
+            val thumb = try { s.thumbnail().asImageBitmap() } catch (e: Exception) { null }
+            if (thumb != null) runOnUiThread { state.thumbs = (state.thumbs + thumb).takeLast(8) }
+            buzz(15)
             if (keyframes.size > MAX_KEYFRAMES) {  // keep every second one, and from now on keep photos twice as far
                 val thinned = keyframes.filterIndexed { i, _ -> i % 2 == 0 }  // apart: still even over the whole walk
                 keyframes.clear(); keyframes.addAll(thinned)
@@ -360,6 +386,15 @@ class MainActivity : ComponentActivity() {
         val locked = fit != null && span >= MIN_SPAN_DEG && fit.used >= 8
         val dbh = fit?.let { 200 * it.r } ?: Double.NaN
         val dist = fit?.let { kotlin.math.hypot(pos[0] - it.cx, pos[1] - it.cz) } ?: Double.NaN
+        val target = settings.targetSpan
+        if (locked && span >= target && !targetReached) {
+            targetReached = true
+            buzz(120)
+            // auto-save: only a good walk (the target reached, a tight fit, the ground known), never while typing
+            if (settings.autoSave && fit!!.rmsCm <= 1.5 && !lastGroundY.isNaN()) runOnUiThread {
+                if (!state.saving && !dialogOpen) saveTree("", "", Double.NaN, auto = true)
+            }
+        }
         // breast height needs the trunk's distance: the walk-around circle once there is one, else the quick estimate
         // (the quick estimate only within the distances its model was trained on, 0.2 to 1.3 m)
         distanceHint = if (!dist.isNaN()) dist else if (quickDist in 0.2..1.3) quickDist else distanceHint
@@ -400,11 +435,14 @@ class MainActivity : ComponentActivity() {
         if (frameLog.size > 3000) frameLog.removeAt(0)
 
         val status = when {
+            lastGroundY.isNaN() && walkViews.isEmpty() ->
+                "Step 1: point the phone down at the ground by your feet for a moment (to find breast height)"
             !r.ok -> r.message
             blurred -> "Slower, please: the photo is blurred"
             fit == null -> "Walk slowly around the trunk, keep it in the cross (${walkViews.size} places)"
             span < MIN_SPAN_DEG -> String.format(Locale.US, "Keep walking around: %.0f of %.0f degrees", span, MIN_SPAN_DEG)
-            span < GOOD_SPAN_DEG -> "You can save now. Walking on to 60 to 90 degrees makes it more exact"
+            span < target -> String.format(Locale.US,
+                "You can save now. Walking on to %.0f degrees makes it more exact", target)
             else -> "Done: save this tree"
         }
         val mapPts = fit?.let { f ->
@@ -436,6 +474,7 @@ class MainActivity : ComponentActivity() {
             state.dbhCm = dbh; state.spreadCm = fit?.rmsCm ?: Double.NaN; state.distanceM = dist
             state.frames = fit?.used ?: 0; state.locked = locked
             state.keyframes = keys
+            state.groundFound = !lastGroundY.isNaN()
             state.status = status
         }
     }
@@ -446,6 +485,7 @@ class MainActivity : ComponentActivity() {
         worker.execute {
             walkViews.clear(); lastWalkPos = null; frameLog.clear(); distanceHint = Double.NaN
             keyframes.clear(); lastKeyPos = null; keyStep = KEY_STEP_M; lastGoodFit = null; lastGroundY = Double.NaN
+            targetReached = false
             quickGeneration++; quickDist = Double.NaN; quickDbh = Double.NaN
             try {  // on the slow thread, after any estimate still running, so its values cannot survive the reset
                 slow.execute { quick.clear(); quickDist = Double.NaN; quickDbh = Double.NaN }
@@ -455,6 +495,7 @@ class MainActivity : ComponentActivity() {
                 state.frames = 0; state.locked = false; state.walkViews = 0; state.walkSpanDeg = 0.0
                 state.walkMap = null; state.walkRadius = Double.NaN; state.keyframes = 0; state.saving = false
                 state.quickDbhCm = Double.NaN; state.quickDistM = Double.NaN
+                state.thumbs = emptyList(); state.groundFound = false
                 if (estimator != null) state.quickStatus = "Quick estimate: --"
             }
         }
@@ -472,7 +513,18 @@ class MainActivity : ComponentActivity() {
         return loc.latitude to loc.longitude
     }
 
-    private fun saveTree(note: String) {
+    /** Short vibration (setting), e.g. when a photo is caught or the walk is long enough. */
+    private fun buzz(ms: Long) {
+        if (!settings.vibrate) return
+        try {
+            val v = if (android.os.Build.VERSION.SDK_INT >= 31)
+                getSystemService(android.os.VibratorManager::class.java)?.defaultVibrator
+            else @Suppress("DEPRECATION") getSystemService(android.os.Vibrator::class.java)
+            v?.vibrate(android.os.VibrationEffect.createOneShot(ms, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (e: Exception) {}
+    }
+
+    private fun saveTree(note: String, species: String, tapeCm: Double, auto: Boolean = false) {
         if (state.dbhCm.isNaN() || state.saving) return
         state.saving = true
         val loc = lastLocation()
@@ -484,7 +536,8 @@ class MainActivity : ComponentActivity() {
             val rec = TreeRecord(
                 time = "", dbhCm = dbh, fitRmsCm = fit.rmsCm, distanceM = dist, places = fit.used,
                 spanDeg = fit.spanDeg, quickDbhCm = quickDbh, lat = null, lon = null, note = note, photo = "", log = "",
-                capture = "",
+                capture = "", species = species, tapeCm = tapeCm, breastHeightM = settings.breastHeight,
+                groundFound = !lastGroundY.isNaN(),
             )
             val bearings = keyframes.map {
                 Math.toDegrees(kotlin.math.atan2(it.position[2] - fit.cz, it.position[0] - fit.cx))
@@ -498,10 +551,13 @@ class MainActivity : ComponentActivity() {
             try {
                 store.save(rec.copy(lat = loc?.first, lon = loc?.second), bmp, frameLog.toList() + walk, photos,
                     doubleArrayOf(fit.cx, fit.cz), fit.r, lastGroundY)
+                val msg = String.format(Locale.US, "%s: DBH %.1f cm, %d photos", if (auto) "Auto-saved" else "Saved",
+                    dbh, photos.size)
                 runOnUiThread {
-                    Toast.makeText(this, String.format(Locale.US, "Saved: DBH %.1f cm, %d photos", dbh, photos.size),
-                        Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    if (auto) state.autoSaved = msg
                 }
+                buzz(60)
             } catch (e: Exception) {
                 runOnUiThread { Toast.makeText(this, "Save failed: ${e.message}", Toast.LENGTH_LONG).show() }
             }
@@ -512,18 +568,32 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun App() {
         var showTrees by remember { mutableStateOf(false) }
-        if (showTrees) TreeList(onBack = { showTrees = false }) else MeasureScreen(onTrees = { showTrees = true })
+        var detail by remember { mutableStateOf<TreeRecord?>(null) }
+        when {
+            detail != null -> TreeDetail(detail!!, onBack = { detail = null })
+            showTrees -> TreeList(onBack = { showTrees = false }, onOpen = { detail = it })
+            else -> MeasureScreen(onTrees = { showTrees = true })
+        }
+    }
+
+    /** One step of the guide at the top: done (green), now (yellow) or still to come (grey). */
+    @Composable
+    private fun Step(label: String, done: Boolean, now: Boolean) {
+        val c = if (done) Color(0xFF00E676) else if (now) Color(0xFFFFD600) else Color(0xFF888888)
+        Box(Modifier.background(c.copy(alpha = 0.22f), RoundedCornerShape(10.dp)).padding(horizontal = 8.dp, vertical = 3.dp)) {
+            Text((if (done) "✓ " else "") + label, color = c, fontSize = 12.sp)
+        }
     }
 
     @Composable
     private fun MeasureScreen(onTrees: () -> Unit) {
         var askNote by remember { mutableStateOf(false) }
         var help by remember { mutableStateOf(false) }
-        var note by remember { mutableStateOf("") }
+        var showSettings by remember { mutableStateOf(false) }
         Box(Modifier.fillMaxSize()) {
             AndroidView(factory = { glView }, modifier = Modifier.fillMaxSize())
             Canvas(Modifier.fillMaxSize()) {
-                // aiming cross: breast height is the middle of the photo
+                // aiming cross: the trunk goes through it, at chest height
                 val c = Offset(size.width / 2, size.height / 2)
                 drawLine(Color(0xCCFFFFFF), c.copy(x = c.x - 40f), c.copy(x = c.x + 40f), strokeWidth = 3f)
                 drawLine(Color(0xCCFFFFFF), c.copy(y = c.y - 40f), c.copy(y = c.y + 40f), strokeWidth = 3f)
@@ -531,7 +601,7 @@ class MainActivity : ComponentActivity() {
                 if (map != null && !state.walkRadius.isNaN()) {
                     // top-down map: the fitted trunk (green circle) and where the phone was (dots), 1.5 m across
                     val box = 260f
-                    val o = Offset(30f, size.height - box - 420f)
+                    val o = Offset(30f, size.height - box - 560f)
                     drawRect(Color(0xAA000000), o, androidx.compose.ui.geometry.Size(box, box))
                     val mid = Offset(o.x + box / 2, o.y + box / 2)
                     val pxPerM = box / 1.5f
@@ -556,18 +626,28 @@ class MainActivity : ComponentActivity() {
                     drawPath(path, Color(0x66FFFFFF), style = Stroke(width = 4f))
                 }
                 if (r.edges.size == 2) {
-                    val c = if (state.locked) Color(0xFF00E676) else if (r.ok) Color(0xFFFFD600) else Color(0xFFFF5252)
+                    val c2 = if (state.locked) Color(0xFF00E676) else if (r.ok) Color(0xFFFFD600) else Color(0xFFFF5252)
                     val a = Offset(r.edges[0].first, r.edges[0].second)
                     val b = Offset(r.edges[1].first, r.edges[1].second)
-                    drawLine(c, a, b, strokeWidth = 6f)
-                    drawCircle(c, 14f, a)
-                    drawCircle(c, 14f, b)
+                    drawLine(c2, a, b, strokeWidth = 6f)
+                    drawCircle(c2, 14f, a)
+                    drawCircle(c2, 14f, b)
                 }
             }
             Column(
                 Modifier.align(Alignment.TopCenter).safeDrawingPadding().padding(12.dp).fillMaxWidth()
                     .background(Color(0xAA000000), RoundedCornerShape(12.dp)).padding(14.dp)
             ) {
+                // the guide: ground, trunk, walk, save
+                val trunk = state.reading?.ok == true || state.walkViews > 0
+                val span = state.walkSpanDeg
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Step("Ground", state.groundFound, !state.groundFound)
+                    Step("Trunk", trunk, state.groundFound && !trunk)
+                    Step(String.format(Locale.US, "Walk %.0f°", span), span >= settings.targetSpan, trunk && span < settings.targetSpan)
+                    Step("Save", false, state.locked)
+                }
+                Spacer(Modifier.height(8.dp))
                 Text(state.status, color = Color.White, fontSize = 16.sp)
                 Spacer(Modifier.height(6.dp))
                 val dbh = state.dbhCm
@@ -577,43 +657,57 @@ class MainActivity : ComponentActivity() {
                     color = if (state.locked) Color(0xFF00E676) else Color.White, fontSize = 30.sp,
                 )
                 Spacer(Modifier.height(6.dp))
-                // how far around the trunk: the bar is full at 90 degrees, the white mark at 30 is the least for a DBH
-                val span = state.walkSpanDeg.toFloat()
+                // how far around the trunk: the bar is full at the target, the white mark at 30 is the least for a DBH
+                val full = maxOf(settings.targetSpan, 60.0).toFloat()
+                val s = span.toFloat()
                 Box(Modifier.fillMaxWidth().height(10.dp).background(Color(0x55FFFFFF), RoundedCornerShape(5.dp))) {
-                    Box(Modifier.fillMaxWidth((span / FULL_SPAN_DEG).coerceIn(0f, 1f)).height(10.dp).background(
+                    Box(Modifier.fillMaxWidth((s / full).coerceIn(0f, 1f)).height(10.dp).background(
                         when {
-                            span >= GOOD_SPAN_DEG -> Color(0xFF00E676)
-                            span >= MIN_SPAN_DEG -> Color(0xFFFFD600)
+                            s >= settings.targetSpan -> Color(0xFF00E676)
+                            s >= MIN_SPAN_DEG -> Color(0xFFFFD600)
                             else -> Color(0xFFFF8A65)
                         }, RoundedCornerShape(5.dp)))
-                    Box(Modifier.fillMaxWidth((MIN_SPAN_DEG / FULL_SPAN_DEG).toFloat()).height(10.dp)) {
+                    Box(Modifier.fillMaxWidth((MIN_SPAN_DEG / full).toFloat()).height(10.dp)) {
                         Box(Modifier.align(Alignment.CenterEnd).size(2.dp, 10.dp).background(Color.White))
                     }
                 }
                 Text(
-                    String.format(Locale.US, "Around the trunk %.0f° (least 30, best 60 to 90)    %d places    %d photos",
-                        state.walkSpanDeg, state.walkViews, state.keyframes) +
+                    String.format(Locale.US, "Around the trunk %.0f° of %.0f    %d places    %d photos caught",
+                        span, settings.targetSpan, state.walkViews, state.keyframes) +
                         "\n" + (if (state.distanceM.isNaN()) "Distance  --" else String.format(Locale.US, "Distance  %.2f m", state.distanceM)) +
                         "    model ${state.modelMs} ms" +
-                        (if (state.reading?.fromGround == true) "\nBreast height: 1.3 m above the ground"
-                         else "\nBreast height: photo centre (no ground found yet)"),
+                        (if (state.groundFound) String.format(Locale.US, "\nBreast height: %.2f m above the ground", settings.breastHeight)
+                         else "\nBreast height: photo centre until the ground is found"),
                     color = Color(0xFFDDDDDD), fontSize = 13.sp,
                 )
-            }
-            Row(
-                Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(16.dp).fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                val pad = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                val light = Modifier.background(Color(0xCCFFFFFF), RoundedCornerShape(24.dp))
-                OutlinedButton(onClick = onTrees, modifier = light, contentPadding = pad) { Text("Trees", fontSize = 13.sp) }
-                Button(onClick = { note = ""; askNote = true }, enabled = !state.dbhCm.isNaN() && !state.saving, contentPadding = pad,
-                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                        disabledContainerColor = Color(0xCC555555), disabledContentColor = Color(0xFFCCCCCC))) {
-                    Text(if (state.locked) "Save tree" else "Save anyway", fontSize = 13.sp)
+                if (state.autoSaved.isNotBlank()) Text(state.autoSaved, color = Color(0xFF00E676), fontSize = 13.sp)
+                Row {
+                    TextButton(onClick = { help = true }) { Text("Help", color = Color(0xFFBBDEFB)) }
+                    TextButton(onClick = { showSettings = true }) { Text("Settings", color = Color(0xFFBBDEFB)) }
                 }
-                OutlinedButton(onClick = { help = true }, modifier = light, contentPadding = pad) { Text("Help", fontSize = 13.sp) }
-                OutlinedButton(onClick = { resetMeasurement() }, modifier = light, contentPadding = pad) { Text("Reset", fontSize = 13.sp) }
+            }
+            Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().fillMaxWidth()) {
+                // the photos caught so far (a photo is kept every few cm walked while the trunk is seen)
+                if (state.thumbs.isNotEmpty()) {
+                    LazyRow(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(state.thumbs) { b ->
+                            Image(b, null, Modifier.size(52.dp, 70.dp).background(Color.Black, RoundedCornerShape(6.dp)))
+                        }
+                    }
+                }
+                Row(Modifier.padding(16.dp).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    val pad = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    val light = Modifier.background(Color(0xCCFFFFFF), RoundedCornerShape(24.dp))
+                    OutlinedButton(onClick = onTrees, modifier = light, contentPadding = pad) { Text("Trees", fontSize = 14.sp) }
+                    Button(onClick = { askNote = true; dialogOpen = true }, enabled = !state.dbhCm.isNaN() && !state.saving,
+                        contentPadding = pad, colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            disabledContainerColor = Color(0xCC555555), disabledContentColor = Color(0xFFCCCCCC))) {
+                        Text(if (state.locked) "Save tree" else "Save anyway", fontSize = 14.sp)
+                    }
+                    OutlinedButton(onClick = { resetMeasurement(); state.autoSaved = "" }, modifier = light, contentPadding = pad) {
+                        Text("New tree", fontSize = 14.sp)
+                    }
+                }
             }
         }
         if (help) {
@@ -622,66 +716,255 @@ class MainActivity : ComponentActivity() {
                 title = { Text("How to measure") },
                 text = {
                     Text(
-                        "1. Hold the phone upright at chest height, 0.5 to 1.5 m from the trunk, trunk through the cross.\n" +
-                        "2. Wait for tracking: good light, some detail in view. Slide the phone slowly sideways at first.\n" +
-                        "3. Walk slowly around the trunk, keeping it in the cross. The bar shows how far around you are: " +
-                        "30 degrees is the least, 60 to 90 degrees is best. The map shows where you stood and the trunk.\n" +
-                        "4. Save tree. The app keeps 7 photos spread around the trunk with the camera positions, like " +
-                        "Orb's trees. No depth is used. Write the tape value in the note (for example: tape 23.5).\n\n" +
-                        "White box: the strip the model reads. Blue dots: trunk it found. Line: trunk edges " +
-                        "(yellow measuring, green locked, red problem). Breast height is 1.3 m above the ground " +
-                        "once the phone has seen the ground."
+                        "1. Ground: point the phone down at the ground by your feet for a moment. The app then knows " +
+                        "where breast height is (1.3 m above the ground, see Settings).\n" +
+                        "2. Trunk: hold the phone upright at chest height, about 1 m from the trunk, trunk through the " +
+                        "cross. Good light helps the phone keep track of where it is.\n" +
+                        "3. Walk: walk slowly sideways around the trunk, keeping it in the cross. The phone buzzes " +
+                        "softly for every photo it catches. The bar fills up to the target (60 degrees, see Settings).\n" +
+                        "4. Save: the app keeps 7 photos spread around the trunk with their camera positions, like " +
+                        "Orb's trees, plus GPS. Add the tape value and species if you have them. Auto-save (Settings) " +
+                        "saves by itself when the walk is long enough and the fit is good.\n\n" +
+                        "No depth is used: the DBH comes from the trunk edges seen from many places. White box: the " +
+                        "strip the model reads. Blue dots: trunk it found. Line: trunk edges (yellow measuring, green " +
+                        "done, red problem). Map: where you stood and the trunk."
                     )
                 },
                 confirmButton = { TextButton(onClick = { help = false }) { Text("OK") } },
             )
         }
-        if (askNote) {
-            AlertDialog(
-                onDismissRequest = { askNote = false },
-                title = { Text(String.format(Locale.US, "Save tree: %.1f cm", state.dbhCm)) },
-                text = { OutlinedTextField(note, { note = it }, label = { Text("Note (e.g. tape 23.5 cm, species)") }) },
-                confirmButton = { TextButton(onClick = { saveTree(note); askNote = false }) { Text("Save") } },
-                dismissButton = { TextButton(onClick = { askNote = false }) { Text("Cancel") } },
-            )
+        if (showSettings) SettingsDialog(onClose = { showSettings = false })
+        if (askNote) SaveDialog(onClose = { askNote = false; dialogOpen = false })
+    }
+
+    @Composable
+    private fun SaveDialog(onClose: () -> Unit) {
+        var tape by remember { mutableStateOf("") }
+        var species by remember { mutableStateOf("") }
+        var note by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = onClose,
+            title = { Text(String.format(Locale.US, "Save tree: %.1f cm", state.dbhCm)) },
+            text = {
+                Column {
+                    OutlinedTextField(tape, { tape = it }, label = { Text("Tape DBH in cm (optional)") }, singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal))
+                    Spacer(Modifier.height(8.dp))
+                    Text("Species", fontSize = 13.sp)
+                    SpeciesPicker(species) { species = it }
+                    OutlinedTextField(note, { note = it }, label = { Text("Note (optional)") })
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { saveTree(note, species, TreeStore.parseNumber(tape)); onClose() }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
+        )
+    }
+
+    /** Quick buttons for the common Icelandic trees, plus free text. */
+    @Composable
+    private fun SpeciesPicker(value: String, onChange: (String) -> Unit) {
+        val common = listOf("Birch", "Spruce", "Pine", "Larch", "Rowan", "Willow", "Aspen")
+        Column {
+            for (rowItems in common.chunked(4)) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (sp in rowItems) {
+                    val on = value.equals(sp, ignoreCase = true)
+                    if (on) Button(onClick = { onChange("") }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)) { Text(sp, fontSize = 12.sp) }
+                    else OutlinedButton(onClick = { onChange(sp) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)) { Text(sp, fontSize = 12.sp) }
+                }
+            }
+            OutlinedTextField(value, onChange, label = { Text("Other species") }, singleLine = true)
         }
     }
 
     @Composable
-    private fun TreeList(onBack: () -> Unit) {
+    private fun SettingsDialog(onClose: () -> Unit) {
+        var breast by remember { mutableStateOf(settings.breastHeight) }
+        var auto by remember { mutableStateOf(settings.autoSave) }
+        var vib by remember { mutableStateOf(settings.vibrate) }
+        var target by remember { mutableStateOf(settings.targetSpan) }
+        AlertDialog(
+            onDismissRequest = onClose,
+            title = { Text("Settings") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Breast height above the ground")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for ((v, label) in listOf(1.3 to "1.30 m (Europe)", 1.37 to "1.37 m (USA)")) {
+                            if (breast == v) Button(onClick = {}) { Text(label, fontSize = 12.sp) }
+                            else OutlinedButton(onClick = { breast = v }) { Text(label, fontSize = 12.sp) }
+                        }
+                    }
+                    Text("Walk around the trunk before it counts as done")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (v in listOf(45.0, 60.0, 90.0)) {
+                            val label = String.format(Locale.US, "%.0f°", v)
+                            if (target == v) Button(onClick = {}) { Text(label) } else OutlinedButton(onClick = { target = v }) { Text(label) }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.Switch(auto, { auto = it }); Spacer(Modifier.size(8.dp))
+                        Text("Auto-save when the walk is done and the fit is good")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.Switch(vib, { vib = it }); Spacer(Modifier.size(8.dp))
+                        Text("Buzz for every photo caught")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    settings.breastHeight = breast; settings.autoSave = auto; settings.vibrate = vib
+                    settings.targetSpan = target; settings.store(); onClose()
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
+        )
+    }
+
+    private fun qualityColor(q: String) = when (q) {
+        "Good" -> Color(0xFF2E7D32); "OK" -> Color(0xFFF9A825); else -> Color(0xFFC62828)
+    }
+
+    @Composable
+    private fun TreeList(onBack: () -> Unit, onOpen: (TreeRecord) -> Unit) {
         val trees = remember { store.all() }
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 OutlinedButton(onClick = onBack) { Text("Back") }
-                Button(onClick = {
-                    store.shareCsvIntent()?.let { startActivity(it) }
-                        ?: Toast.makeText(this@MainActivity, "No trees saved yet", Toast.LENGTH_SHORT).show()
-                }) { Text("Export CSV") }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = {
+                        store.shareCsvIntent()?.let { startActivity(it) }
+                            ?: Toast.makeText(this@MainActivity, "No trees saved yet", Toast.LENGTH_SHORT).show()
+                    }) { Text("CSV") }
+                    Button(onClick = {
+                        worker.execute {
+                            val i = try { store.shareZipIntent() } catch (e: Exception) { null }
+                            runOnUiThread {
+                                i?.let { startActivity(it) }
+                                    ?: Toast.makeText(this@MainActivity, "Nothing to export", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }) { Text("Export all") }
+                }
             }
             Spacer(Modifier.height(12.dp))
-            Text("${trees.size} trees saved", fontSize = 18.sp)
+            val good = trees.count { it.quality == "Good" }
+            Text("${trees.size} trees saved" + if (trees.isNotEmpty()) "   ($good good)" else "", fontSize = 18.sp)
+            Text("Tap a tree to see its photos, edit or delete it.", fontSize = 12.sp, color = Color.Gray)
             Spacer(Modifier.height(8.dp))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(trees) { t ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().clickable { onOpen(t) }, verticalAlignment = Alignment.CenterVertically) {
                         val bmp = remember(t.photo) {
                             store.photoFile(t.photo)?.let { f ->
                                 BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = 8 })
                             }
                         }
-                        if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.size(72.dp))
+                        if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.size(64.dp, 80.dp))
                         Spacer(Modifier.size(12.dp))
-                        Column {
-                            Text(String.format(Locale.US, "DBH %.1f cm  (fit ± %.1f)", t.dbhCm, t.fitRmsCm), fontSize = 18.sp)
-                            Text(String.format(Locale.US, "%.0f° around   %d places   distance %.2f m", t.spanDeg, t.places,
-                                t.distanceM) + if (t.quickDbhCm.isNaN()) "" else String.format(Locale.US, "   quick %.1f cm",
-                                t.quickDbhCm), fontSize = 12.sp)
-                            Text(t.time + if (t.capture.isNotBlank()) "   photos: ${t.capture}" else "", fontSize = 12.sp)
-                            if (t.note.isNotBlank()) Text(t.note, fontSize = 13.sp)
+                        Column(Modifier.weight(1f)) {
+                            Text(String.format(Locale.US, "DBH %.1f cm", t.dbhCm) +
+                                (if (t.tapeCm.isNaN()) "" else String.format(Locale.US, "   tape %.1f", t.tapeCm)), fontSize = 18.sp)
+                            Text((t.species.ifBlank { "species not set" }) + "   " + t.time, fontSize = 12.sp)
+                            Text(String.format(Locale.US, "%.0f° around, %d places", t.spanDeg, t.places), fontSize = 12.sp)
+                        }
+                        Box(Modifier.background(qualityColor(t.quality), RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                            Text(t.quality, color = Color.White, fontSize = 12.sp)
                         }
                     }
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun TreeDetail(t0: TreeRecord, onBack: () -> Unit) {
+        var t by remember { mutableStateOf(t0) }
+        var tape by remember { mutableStateOf(if (t0.tapeCm.isNaN()) "" else String.format(Locale.US, "%.1f", t0.tapeCm)) }
+        var species by remember { mutableStateOf(t0.species) }
+        var note by remember { mutableStateOf(t0.note) }
+        var confirmDelete by remember { mutableStateOf(false) }
+        val photos = remember(t0.log) {
+            store.capturePhotos(t0).mapNotNull { f ->
+                try {
+                    val b = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = 4 }) ?: return@mapNotNull null
+                    // the capture photos are stored as the camera gives them (sideways): turn them upright to show
+                    Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { postRotate(90f) }, true).asImageBitmap()
+                } catch (e: Exception) { null }
+            }
+        }
+        LazyColumn(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    OutlinedButton(onClick = onBack) { Text("Back") }
+                    Button(onClick = {
+                        worker.execute {
+                            val i = try { store.shareZipIntent(t) } catch (e: Exception) { null }
+                            runOnUiThread { i?.let { startActivity(it) } }
+                        }
+                    }) { Text("Share tree") }
+                }
+            }
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(String.format(Locale.US, "DBH %.1f cm", t.dbhCm), fontSize = 30.sp)
+                    Spacer(Modifier.size(12.dp))
+                    Box(Modifier.background(qualityColor(t.quality), RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(t.quality, color = Color.White)
+                    }
+                }
+                Text(String.format(Locale.US, "Walked %.0f° around the trunk, %d places, fit ± %.1f cm, distance %.2f m",
+                    t.spanDeg, t.places, t.fitRmsCm, t.distanceM), fontSize = 13.sp)
+                Text(String.format(Locale.US, "Breast height %.2f m%s", t.breastHeightM,
+                    if (t.groundFound) " above the ground" else " (ground not found: photo centre)"), fontSize = 13.sp)
+                Text(t.time + (if (t.lat != null && t.lon != null) String.format(Locale.US, "   GPS %.5f, %.5f", t.lat, t.lon) else ""),
+                    fontSize = 13.sp)
+                if (!t.tapeCm.isNaN()) Text(String.format(Locale.US, "App minus tape: %+.1f cm", t.dbhCm - t.tapeCm), fontSize = 13.sp)
+            }
+            item {
+                if (photos.isEmpty()) Text("No photos kept for this tree.", color = Color.Gray)
+                else {
+                    Text("${photos.size} photos around the trunk (with their camera positions in Trees.json)", fontSize = 13.sp)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(photos) { b -> Image(b, null, Modifier.size(120.dp, 160.dp)) }
+                    }
+                }
+            }
+            item {
+                OutlinedTextField(tape, { tape = it }, label = { Text("Tape DBH in cm") }, singleLine = true,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal))
+                Spacer(Modifier.height(6.dp))
+                SpeciesPicker(species) { species = it }
+                OutlinedTextField(note, { note = it }, label = { Text("Note") })
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        val tp = TreeStore.parseNumber(tape)
+                        worker.execute { store.update(t.log, note, species, tp) }
+                        t = t.copy(note = TreeStore.safe(note), species = TreeStore.safe(species), tapeCm = tp)
+                        Toast.makeText(this@MainActivity, "Saved", Toast.LENGTH_SHORT).show()
+                    }) { Text("Save changes") }
+                    OutlinedButton(onClick = { confirmDelete = true }) { Text("Delete", color = Color(0xFFC62828)) }
+                }
+            }
+        }
+        if (confirmDelete) {
+            AlertDialog(
+                onDismissRequest = { confirmDelete = false },
+                title = { Text("Delete this tree?") },
+                text = { Text("Its line, photo, log and the 7 photos are removed from the phone. This cannot be undone.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        worker.execute { store.delete(t.log) }
+                        confirmDelete = false; onBack()
+                    }) { Text("Delete", color = Color(0xFFC62828)) }
+                },
+                dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+            )
         }
     }
 
