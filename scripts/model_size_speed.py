@@ -53,39 +53,65 @@ def geometry_seconds(runs):
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--size", type=int, nargs=2, default=[640, 360], help="photo width and height given to the models")
+    p.add_argument("--strip", type=int, default=96, help="width in pixels of the breast-height strip (US22)")
     p.add_argument("--threads", type=int, default=4, help="CPU cores to use (a phone has about 4 fast ones)")
     p.add_argument("--runs", type=int, default=10)
     p.add_argument("--out", default="model_size_speed.json")
     args = p.parse_args(argv)
     torch.set_num_threads(args.threads)
     w, h = args.size
+    sw = min(args.strip, w if w >= h else h)
+    strip_hw = (h, sw) if w >= h else (sw, w)
 
-    seg = TrunkSegNet(pretrained=False).eval()
+    seg = TrunkSegNet(pretrained=False, arch="resnet18").eval()
+    light = TrunkSegNet(pretrained=False, arch="light").eval()
     old = TreeDBHModel(num_circles=64, pretrained=False).eval()
     photo, tree7 = torch.randn(1, 3, h, w), torch.randn(7, 3, h, w)
+    photo_strip, tree7_strip = torch.randn(1, 3, *strip_hw), torch.randn(7, 3, *strip_hw)
+    n_tree_runs = max(3, args.runs // 3)
     with torch.no_grad():
         seg_photo = timed(lambda: seg(photo), args.runs)
-        seg_tree = timed(lambda: seg(tree7), max(3, args.runs // 3))
-        old_tree = timed(lambda: old(tree7[None], torch.ones(1, 7, dtype=torch.bool)), max(3, args.runs // 3))
+        seg_tree = timed(lambda: seg(tree7), n_tree_runs)
+        seg_strip_photo = timed(lambda: seg(photo_strip), args.runs)
+        seg_strip_tree = timed(lambda: seg(tree7_strip), n_tree_runs)
+        light_photo = timed(lambda: light(photo), args.runs)
+        light_tree = timed(lambda: light(tree7), n_tree_runs)
+        light_strip_photo = timed(lambda: light(photo_strip), args.runs)
+        light_strip_tree = timed(lambda: light(tree7_strip), n_tree_runs)
+        old_tree = timed(lambda: old(tree7[None], torch.ones(1, 7, dtype=torch.bool)), n_tree_runs)
     geo = geometry_seconds(args.runs)
 
     result = {
         "computer": f"{platform.system()} {platform.machine()} {platform.processor()}".strip(),
-        "threads": args.threads, "photo_size": [w, h], "torch": torch.__version__,
+        "threads": args.threads, "photo_size": [w, h], "strip_width": sw, "strip_size": [strip_hw[1], strip_hw[0]],
+        "torch": torch.__version__,
         "trunk_mask_model": {**size(seg), "seconds_per_photo": seg_photo, "seconds_per_tree_7_photos": seg_tree,
                              "geometry_seconds_per_tree": geo, "seconds_per_tree_total": seg_tree + geo},
+        "trunk_mask_strip": {**size(seg), "strip_width": sw, "seconds_per_photo": seg_strip_photo,
+                             "seconds_per_tree_7_photos": seg_strip_tree,
+                             "geometry_seconds_per_tree": geo, "seconds_per_tree_total": seg_strip_tree + geo},
+        "light_mask_model": {**size(light), "seconds_per_photo": light_photo, "seconds_per_tree_7_photos": light_tree,
+                             "geometry_seconds_per_tree": geo, "seconds_per_tree_total": light_tree + geo},
+        "light_mask_strip": {**size(light), "strip_width": sw, "seconds_per_photo": light_strip_photo,
+                             "seconds_per_tree_7_photos": light_strip_tree,
+                             "geometry_seconds_per_tree": geo, "seconds_per_tree_total": light_strip_tree + geo},
         "sprint2_dbh_model": {**size(old), "seconds_per_tree_7_photos": old_tree},
     }
     with open(args.out, "w") as f:
         json.dump(result, f, indent=1)
-    s, o = result["trunk_mask_model"], result["sprint2_dbh_model"]
-    print(f"{result['computer']}, {args.threads} CPU threads, photos {w} x {h}")
-    print(f"Trunk mask model: {s['numbers'] / 1e6:.1f} million numbers, {s['mb_full_precision']:.0f} MB "
-          f"({s['mb_half_precision']:.0f} MB half precision, about {s['mb_8bit']:.0f} MB in 8 bits); "
-          f"{s['seconds_per_photo']:.2f} s per photo, {s['seconds_per_tree_7_photos']:.2f} s per tree, "
-          f"+ geometry {1000 * geo:.0f} ms = {s['seconds_per_tree_total']:.2f} s per tree")
-    print(f"Sprint 2 DBH model: {o['numbers'] / 1e6:.1f} million numbers, {o['mb_full_precision']:.0f} MB; "
-          f"{o['seconds_per_tree_7_photos']:.2f} s per tree")
+    s, ss = result["trunk_mask_model"], result["trunk_mask_strip"]
+    lm, ls, o = result["light_mask_model"], result["light_mask_strip"], result["sprint2_dbh_model"]
+    print(f"{result['computer']}, {args.threads} CPU threads, photos {w} x {h}, strip {strip_hw[1]} x {strip_hw[0]}")
+    print(f"Trunk mask model (resnet18, full): {s['numbers'] / 1e6:.1f}M params, {s['mb_half_precision']:.1f} MB FP16; "
+          f"{s['seconds_per_photo']:.2f} s/photo, {s['seconds_per_tree_total']:.2f} s/tree (incl. {1000 * geo:.0f} ms geometry)")
+    print(f"Trunk mask model (resnet18, strip {sw} px): {ss['seconds_per_photo']:.2f} s/photo, "
+          f"{ss['seconds_per_tree_total']:.2f} s/tree ({s['seconds_per_tree_total'] / max(ss['seconds_per_tree_total'], 1e-6):.1f}x faster)")
+    print(f"Light mask model (light, full): {lm['numbers'] / 1e6:.1f}M params, {lm['mb_half_precision']:.1f} MB FP16 "
+          f"({lm['mb_8bit']:.1f} MB 8-bit); {lm['seconds_per_photo']:.2f} s/photo, {lm['seconds_per_tree_total']:.2f} s/tree")
+    print(f"Light mask model (light, strip {sw} px): {ls['seconds_per_photo']:.2f} s/photo, "
+          f"{ls['seconds_per_tree_total']:.2f} s/tree ({s['seconds_per_tree_total'] / max(ls['seconds_per_tree_total'], 1e-6):.1f}x faster)")
+    print(f"Sprint 2 DBH model: {o['numbers'] / 1e6:.1f}M params, {o['mb_full_precision']:.0f} MB; "
+          f"{o['seconds_per_tree_7_photos']:.2f} s/tree")
     print(f"Saved in {args.out}")
     return result
 

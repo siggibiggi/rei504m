@@ -7,9 +7,9 @@ import torch
 
 
 def dbh_from_circles(circles):
-    """DBH = diameter of the circle closest to breast height (y = 0). circles: [B, K, 7] -> [B]"""
+    """DBH = diameter of the circle closest to breast height (y = 0), never below 0. circles: [B, K, 7] -> [B]"""
     idx = circles[..., 1].abs().argmin(dim=1)
-    return 2 * circles[torch.arange(circles.shape[0]), idx, 6]
+    return 2 * circles[torch.arange(circles.shape[0]), idx, 6].clamp(min=0.0)
 
 
 def batch_errors(pred_circles, batch):

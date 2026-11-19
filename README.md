@@ -1,18 +1,21 @@
 # Virtual Forest: measuring trees from photos
 
 Group 3, REI504M Cloud Computing and Big Data, University of Iceland, autumn 2026.
-Client: **Orb ehf**. Last updated: 14 October 2026 (end of Sprint 2).
+Client: **Orb ehf**. Last updated: 17 November 2026 (Sprint 4 complete; final presentation 7 December 2026).
 
 Measuring trees by hand is slow and expensive. Orb wants to measure trees from photos instead.
 This project teaches a computer model to look at **7 photos of a tree** and tell **how thick the
 trunk is**. We train it on two supercomputers, DEEP and JURECA, at the Jülich Supercomputing
 Centre (JSC) in Germany.
 
-**Where we are now:** on 531 test trees the model has never seen, its answer is on average
-**3.69 cm** off. Simply guessing the average trunk thickness (26.2 cm) for every tree is on
-average **12.59 cm** off. For half of the test trees, the answer is within 3 cm. Orb's target is
-about 3 cm, not yet confirmed by Orb. All photos so far are computer-made (rendered in Unreal
-Engine); real photos are not tested yet.
+**Where we are now:** with our two-step method (trunk mask model + camera geometry), on 815
+synthetic test trees (`dataset_oct26`) the average DBH error is **0.39 cm** (**99%** within
+Orb's 3 cm target), down from **3.69 cm** in Sprint 2, and **0.63 cm** (**97%** within 3 cm) on
+`dataset_5nov`. For mobile use (US22), a lighter breast-height strip model runs in **0.09 s per
+tree** on 4 CPU threads (**1.31 cm** MAE, **90%** within 3 cm on 366 synthetic test trees) and is
+deployed in an Android prototype (`apps/android/`). On real Orb Vision photos (Haukadalur), trunk
+masks transfer to real bark, giving a **2.4 cm** median error when combined with a learned
+distance model (limited by missing phone camera distances/poses).
 
 ---
 
@@ -48,6 +51,20 @@ flowchart LR
 ## Results
 
 ![Average DBH error on test trees: our model against guessing the average](docs/images/results_dbh_error.png)
+
+### Sprint 3 & 4: Two-step method, mobile model, real trees, scaling & cloud cost
+
+| Stage / Method | Dataset | Test trees | Average error (MAE) | Within 3 cm |
+|---|---|---|---|---|
+| **Two-step mask + geometry** | `dataset_oct26` (8,531 trees) | 815 | **0.39 cm** | **99%** |
+| Guessing the average (26.3 cm) | `dataset_oct26` | 815 | 11.99 cm | 14% |
+| **Two-step mask + geometry** | `dataset_5nov` (landscape fix) | — | **0.63 cm** | **97%** |
+| **Light strip phone model (US22)** | `dataset_5nov` (96 px strip, 0.09 s/tree CPU) | 366 | **1.31 cm** | **90%** |
+| **Real photos (geometry + distance model)** | Haukadalur (Orb Vision) | — | **2.4 cm** (median) | ~50% |
+
+- **GPU scaling (US13, JURECA):** DDP reaches **3.68x** speedup on 4 NVIDIA A100 GPUs at global batch 128 (`599.5` vs `162.9` photos/s, 92.0% efficiency; see [docs/US13_US14.md](docs/US13_US14.md)).
+- **Cloud cost (US14):** One 20-epoch training run (`57 min 23 s` billed, 0.96 h) costs **$3.51** on GCP/Azure (1x A100), **$21.00** on AWS (8-GPU minimum), or **122 core-hours** on JURECA.
+- **Phone apps:** An Android prototype (`TreeDBH` in [apps/android/](apps/android/README.md)) runs the light US22 ONNX model offline on-device; [apps/IOS_PORT.md](apps/IOS_PORT.md) documents the iOS/ARKit port.
 
 ### Orb's new dataset with trunk masks (860 trees), 23 October 2026
 
@@ -148,45 +165,22 @@ flowchart TB
 flowchart LR
     SP1["Sprint 1, done<br/>(until 24 Sep)<br/><br/>Requirements and plan<br/>Orb's sample analysed"]
     SP2["Sprint 2, done<br/>(until 15 Oct)<br/><br/>Supercomputer access<br/>Full pipeline, steps 1 to 6<br/>Full dataset: 3.69 cm<br/>28 tests,<br/>pipeline code in main"]
-    SP3["Sprint 3, now<br/>(until 5 Nov)<br/><br/>Orb's new data<br/>with trunk masks<br/>Mask model + geometry<br/>Stable DBH reading,<br/>repeated runs"]
-    SP4["Sprint 4, later<br/>(until 12 Nov)<br/><br/>GPU speed and<br/>cloud cost comparison<br/>Final report,<br/>handover to Orb"]
+    SP3["Sprint 3, done<br/>(until 5 Nov)<br/><br/>Orb's new data<br/>with trunk masks<br/>Mask model + geometry<br/>0.39 cm on 815 trees"]
+    SP4["Sprint 4, done<br/>(until 12 Nov)<br/><br/>US13/14 GPU scaling & cost<br/>US22 light phone model<br/>Real trees + Android app<br/>Final presentation 7 Dec"]
     SP1 --> SP2 --> SP3 --> SP4
     classDef done fill:#CDEBCD,stroke:#0ca30c,stroke-width:2px,color:#1a1a1a
     classDef next fill:#ffffff,stroke:#2a78d6,stroke-width:2px,stroke-dasharray:6 4,color:#1a1a1a
-    class SP1,SP2 done
-    class SP3,SP4 next
+    class SP1,SP2,SP3,SP4 done
 ```
 
-**Done (Sprints 1 and 2)**
-- Access to the DEEP and JURECA supercomputers for all three members.
-- A written agreement on the format of the data passed from one step of the pipeline to the
-  next, so everyone's code fits together ([DATA_CONTRACT.md](DATA_CONTRACT.md)).
-- Every step of the pipeline above, run end to end on DEEP with Orb's full dataset. Steps 2 to 5
-  are also checked by 28 automatic tests.
-- First results on Orb's sample, then on Orb's full dataset of 5,380 trees.
-- All pipeline code merged into the `main` branch through reviewed pull requests (13 and 14 October).
+**Done (Sprints 1–4)**
+- Access to the DEEP and JURECA supercomputers for all three members, plus [DATA_CONTRACT.md](DATA_CONTRACT.md).
+- Sprint 2 pipeline: end-to-end DBH prediction on 5,380 trees (`3.69 cm` MAE).
+- Sprint 3 two-step pipeline: `.tar` packing (`scripts/pack_orb.py`), trunk mask model + circle-fit geometry (`0.39 cm` MAE, `99%` within 3 cm on 815 test trees), species/size breakdown (`scripts/evaluate.py`), trunk centre & multi-view hints (`scripts/make_hints.py`).
+- Sprint 4 scaling, mobile & real trees: DDP multi-GPU scaling & cloud cost ([docs/US13_US14.md](docs/US13_US14.md)), lighter breast-height strip phone model (`--arch light --strip`, US22), landscape & real Haukadalur tree distance model (`scripts/train_distance.py`, `scripts/measure_real.py`), Android app ([apps/android/](apps/android/README.md)), and iOS port guide ([apps/IOS_PORT.md](apps/IOS_PORT.md)).
 
-**Next: Sprint 3 (until Gate 3 on 5 November)**
-- Orb's new dataset (22 October): read its `.tar` directly, pack it into two big files so training
-  is faster, and a train / validation / test split that never changes when Orb adds trees.
-- The two-step method: a model draws the trunk mask in each photo, then the DBH comes from the
-  7 masks by geometry (0.24 cm with Orb's own masks).
-- Model size and speed for the phone (first numbers: 29 MB in half precision).
-- Read the DBH exactly at breast height, so results stop jumping between epochs, and give the model
-  the camera positions, so it knows how far away the tree is (Orb's camera records no depth).
-- Train each setting several times, each time with different random choices (for example the
-  order the trees are shown in), to see how much the results change from run to run.
-- Check the accuracy by tree size and by species.
-- Start measuring training speed on more GPUs.
-- Use the overlap rule during training: each trunk circle must stay connected to the circle next
-  to it, so the predicted trunk does not break into separate pieces.
-- Write automatic tests for step 1 (reading Orb's data).
-
-**Then: Sprint 4 (until Gate 4 on 12 November)**
-- Training speed on more GPUs, and what the same training would cost in a public cloud
-  (renting the computers from a company such as Amazon or Google).
-- If time allows: test on real photos from Orb's camera, and predict tree height.
-- Final report and handover to Orb.
+**Remaining (before 7 December)**
+- Real-tree field testing with a tape measure (`apps/android/tools/field_test.py`), final report, and handover presentation to Orb.
 
 ---
 
@@ -212,7 +206,7 @@ python -m pip install torch torchvision numpy pillow pytest
 python -m pytest -q
 ```
 
-All 62 tests should pass. On a normal laptop this takes about one to two minutes. They use small
+All 104 tests should pass. On a normal laptop this takes a few minutes. They use small
 made-up data, so no Orb data is needed.
 
 ### On DEEP: the whole pipeline on Orb's full dataset
@@ -284,17 +278,26 @@ Good to know:
 | `scripts/evaluate.py` | DBH error of a finished run by species and by tree size |
 | `src/data/orb.py` | Orb's new `.tar` datasets: reads single files without unpacking, tree names, the split that never changes |
 | `scripts/pack_orb.py` | Packs a `.tar` dataset into two big files for fast training |
-| `src/seg_model.py` | The trunk mask model (ResNet18 with a U-Net decoder) |
-| `scripts/train_seg.py` | Trains the trunk mask model and measures the DBH its masks give on the test trees (`--eval-only` measures a trained run again) |
+| `src/seg_model.py` | The trunk mask model (`TrunkSegNet`: ResNet18 or light US22 phone model with U-Net decoder) |
+| `scripts/train_seg.py` | Trains the trunk mask model and measures DBH on test trees (`--eval-only`, `--hints`, `--init`, `--arch light`, `--strip`) |
+| `scripts/make_hints.py` | Multi-view hints: the first model's masks of all 7 photos and the cameras give a 3D trunk (lean and taper too), drawn back into every photo as a 4th input channel |
 | `scripts/old_model_on_orb.py` | Prepares the new dataset in the old format, so the Sprint 2 model can be measured on the same test trees |
 | `scripts/eval_old_dataset.py` | The trained mask model on the old dataset's 531 test trees, to compare with the Sprint 2 model on the same trees |
 | `scripts/check_projection.py` | Checks that Orb's camera numbers line up with the photos and masks |
-| `scripts/mask_geometry.py` | The geometry: DBH from 7 masks and the cameras; also measures Orb's masks |
-| `scripts/model_size_speed.py` | Model size and speed on a CPU, for the phone question |
+| `scripts/mask_geometry.py` | The geometry: the trunk circle at breast height (DBH and centre) from 7 masks and the cameras; also measures Orb's masks |
+| `scripts/model_size_speed.py` | Model size and speed on a CPU, for the phone question (US19/US22) |
+| `scripts/train_distance.py` | Distance model: predicts camera-to-trunk distance from one photo and its trunk mask (for real photos without poses) |
+| `scripts/measure_real.py` | Measures DBH on Orb's real photos combining camera-pose geometry and the distance model |
+| `scripts/finetune_real.py` | 5-fold cross-validation fine-tuning of the distance model on real tree photos |
+| `scripts/benchmark_gpu.py` | Multi-GPU DDP training throughput benchmark on JURECA/DEEP (US13) |
+| `scripts/benchmark_table.py` | Builds the scaling markdown table from GPU benchmark JSON outputs |
+| `scripts/training_cost.py` | Computes cloud vs. JURECA core-hour cost from a finished run's `summary.json` (US14) |
 | `scripts/depth_check.py` | Older datasets: is the rendered trunk as thick as its circle in Trees.json? (from Orb's depth images) |
-| `tests/` | 62 automatic tests |
+| `tests/` | 104 automatic unit/pipeline tests |
 | `DATA_CONTRACT.md` | The agreed format of the data passed from one step of the pipeline to the next |
+| `apps/` | The phone app: `apps/android/` (TreeDBH, measures a real tree's DBH on the phone) and `apps/IOS_PORT.md` (guide for the iOS version) |
 | `docs/JSC_GUIDE.md` | Step-by-step guide to running the whole pipeline on JSC |
+| `docs/US13_US14.md` | Multi-GPU DDP scaling results (US13) and cloud cost comparison (US14) |
 | `docs/images/` | Pictures used in this README |
 
 ---
@@ -303,9 +306,9 @@ Good to know:
 
 | Member | Main work |
 |---|---|
-| Soukaïna Mahboub Mehboub | Project manager. Data loader, augmentation, training and evaluation, supercomputer jobs |
-| Sigurður Kjartansson | Model, loss functions, model tests, Sprint 2 documents |
-| Óli Þorbjörn Guðbjartsson | Reading Orb's data, the ±1.3 m trunk part, the train / validation / test split |
+| Soukaïna Mahboub Mehboub | Project manager. Data loader, augmentation, two-step pipeline, real-tree evaluation, Android app (`TreeDBH`), JSC jobs, Sprint 3–4 docs |
+| Sigurður Kjartansson | Sprint 2 model & loss functions, model tests, Sprint 2 documents, lighter phone strip model (US22) |
+| Óli Þorbjörn Guðbjartsson | `Trees.json` parser & ±1.3 m split, parser tests, overlap loss integration, multi-GPU DDP scaling (US13) & cloud cost (US14), iOS app prototype |
 
 How we work: everyone works on their own branch (their own copy of the code), and code changes
 reach `main`, the shared version, only through a pull request that another member reviews. We

@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 import numpy as np
 import mask_geometry as mg
+import train_seg
 from test_check_projection import as_tree, fake_tree, write_dataset
 
 CAM = mg.ORB_CAMERA
@@ -76,11 +77,46 @@ def test_too_few_masks_gives_no_dbh():
     assert "only 3 photos" in mg.dbh_from_masks(tree, CAM, 0.0)["failed"]
 
 
+def test_the_whole_circle_at_breast_height():
+    record, _, tree = make(7, lean=(0.05, -0.03))
+    dbh, how, centre = mg.measure_circle(tree, CAM, 0.0)
+    assert how == "fit" and abs(dbh - true_dbh_cm(record)) < 0.5
+    assert mg.centre_error_cm(tree, centre, 0.0) < 1.0  # the circle is where the trunk is
+    assert mg.measure_dbh(tree, CAM, 0.0) == (dbh, how)  # the DBH is the same as before
+
+
+def test_true_centre_lies_between_two_circles():
+    _, _, tree = make(8, circles=40, lean=(0.1, 0.0))  # a circle every 19 cm, leaning 10 cm per metre
+    assert np.allclose(mg.true_centre(tree, 1.0), [0.06 + 0.1 * 1.0, 0.04], atol=1e-6)
+    assert abs(mg.centre_error_cm(tree, (0.16, 0.07), 1.0) - 3.0) < 1e-6
+
+
+def test_a_failed_fit_still_gives_a_centre():
+    record, masks, tree = make(5)
+    tree.masks = masks[:3] + [None] * 4  # too few photos for the circle fit
+    dbh, how, centre = mg.measure_circle(tree, CAM, 0.0)
+    assert how == "fallback" and centre is not None
+    assert mg.centre_error_cm(tree, centre, 0.0) < 1.0  # where the cameras look, here right at the trunk
+
+
+def test_the_3d_trunk_leans_and_tapers_like_the_tree():
+    record, _, tree = make(9, lean=(0.08, -0.04))  # 8 cm and -4 cm sideways per metre up; radius 2 cm less per metre
+    trunk = mg.trunk_from_masks(tree, CAM, record["GroundLevel"])
+    assert trunk["how"] == "line" and trunk["circles"] >= 4
+    assert abs(trunk["lean"][0] - 0.08) < 0.02 and abs(trunk["lean"][1] + 0.04) < 0.02
+    assert abs(trunk["taper"] + 0.02) < 0.015
+    assert abs(200 * trunk["r"] - true_dbh_cm(record)) < 1.0
+    centres, normals, radii = mg.trunk_circles(trunk, record["GroundLevel"])
+    k = int(np.argmin(np.abs(centres[:, 1])))  # breast height
+    assert mg.centre_error_cm(tree, centres[k, [0, 2]], 0.0) < 1.0 and np.allclose(np.linalg.norm(normals, axis=1), 1)
+
+
 def test_two_stems_are_marked():
     record, _, tree = make(6)
     assert not mg.is_multi_stem(tree)
     tree.centres[150:, 0] += 0.45  # the upper part jumps 45 cm sideways: a second stem
     assert mg.is_multi_stem(tree)
+    assert train_seg.centre_cm(tree, (0.06, 0.04), 0.0) == ""  # its circles mix both stems: no true centre
 
 
 def test_warns_when_the_camera_reading_changes(tmp_path, capsys):
@@ -116,6 +152,47 @@ def test_whole_script_goes_on_past_bad_masks(tmp_path):
     assert summary["top_of_photo_points"] == {"left": 3}
     assert summary["dbh_from_masks"]["mae_cm"] < 0.5
     assert 0.98 < summary["width_ratio"]["median"] < 1.02
+    assert summary["centre_from_masks"]["trees"] == 2 and summary["centre_from_masks"]["median_cm"] < 1.0
+    assert summary["centre_where_cameras_look"]["trees"] == 2  # compared on the same trees
     rows = (out / "mask_geometry.csv").read_text().splitlines()
     assert len(rows) == 4 and "only 0 photos" in rows[3]
     assert ",6,1," in rows[2]  # tree_1: 6 photos with a mask, 1 without
+
+
+def test_camera_for_picks_the_reading_per_tree():
+    portrait, _ = fake_tree(0, mg.ORB_CAMERA, sideways=True)
+    landscape, _ = fake_tree(1, mg.LANDSCAPE_CAMERA, sideways=False)
+    assert mg.camera_for(portrait) is mg.ORB_CAMERA
+    assert mg.camera_for(landscape) is mg.LANDSCAPE_CAMERA
+    p, q = mg.upright_scores(landscape["Views"])
+    assert q > 0.95 and abs(p) < 0.1
+
+
+def test_landscape_tree_measured_with_its_own_reading():
+    record, masks = fake_tree(3, mg.LANDSCAPE_CAMERA, sideways=False, circles=DENSE, size=REAL)
+    tree = as_tree(3, record, masks)
+    cam = mg.camera_for(tree)
+    assert cam is mg.LANDSCAPE_CAMERA
+    fit = mg.dbh_from_masks(tree, cam, 0.0)
+    assert "failed" not in fit and abs(200 * fit["r"] - true_dbh_cm(record)) < 0.5
+    wrong = mg.dbh_from_masks(tree, mg.ORB_CAMERA, 0.0)  # the Sprint 3 reading on a landscape tree
+    assert "failed" in wrong or abs(200 * wrong["r"] - true_dbh_cm(record)) > 2.0
+
+
+def test_breast_strip_box_covers_breast_height_and_gives_same_dbh():
+    """Cropping the masks to a narrow strip around breast height gives the exact same DBH (US22)."""
+    for sideways in (True, False):
+        record, masks, tree = make(10, sideways=sideways)
+        full_dbh, full_how, full_centre = mg.measure_circle(tree, CAM, 0.0)
+        boxes = mg.tree_strip_boxes(tree, CAM, 0.0, (360, 640), (720, 1280), strip_width=96)
+        assert len(boxes) == 7
+        stripped = []
+        for m, (r0, r1, c0, c1) in zip(masks, boxes):
+            # scale the box from 360x640 to 720x1280
+            s = np.zeros_like(m)
+            s[2 * r0:2 * r1, 2 * c0:2 * c1] = m[2 * r0:2 * r1, 2 * c0:2 * c1]
+            stripped.append(s)
+        tree.masks = stripped
+        strip_dbh, strip_how, strip_centre = mg.measure_circle(tree, CAM, 0.0)
+        assert strip_how == full_how == "fit"
+        assert abs(strip_dbh - full_dbh) < 1e-6 and np.allclose(strip_centre, full_centre)
