@@ -177,3 +177,22 @@ def test_landscape_tree_measured_with_its_own_reading():
     assert "failed" not in fit and abs(200 * fit["r"] - true_dbh_cm(record)) < 0.5
     wrong = mg.dbh_from_masks(tree, mg.ORB_CAMERA, 0.0)  # the Sprint 3 reading on a landscape tree
     assert "failed" in wrong or abs(200 * wrong["r"] - true_dbh_cm(record)) > 2.0
+
+
+def test_breast_strip_box_covers_breast_height_and_gives_same_dbh():
+    """Cropping the masks to a narrow strip around breast height gives the exact same DBH (US22)."""
+    for sideways in (True, False):
+        record, masks, tree = make(10, sideways=sideways)
+        full_dbh, full_how, full_centre = mg.measure_circle(tree, CAM, 0.0)
+        boxes = mg.tree_strip_boxes(tree, CAM, 0.0, (360, 640), (720, 1280), strip_width=96)
+        assert len(boxes) == 7
+        stripped = []
+        for m, (r0, r1, c0, c1) in zip(masks, boxes):
+            # scale the box from 360x640 to 720x1280
+            s = np.zeros_like(m)
+            s[2 * r0:2 * r1, 2 * c0:2 * c1] = m[2 * r0:2 * r1, 2 * c0:2 * c1]
+            stripped.append(s)
+        tree.masks = stripped
+        strip_dbh, strip_how, strip_centre = mg.measure_circle(tree, CAM, 0.0)
+        assert strip_how == full_how == "fit"
+        assert abs(strip_dbh - full_dbh) < 1e-6 and np.allclose(strip_centre, full_centre)
