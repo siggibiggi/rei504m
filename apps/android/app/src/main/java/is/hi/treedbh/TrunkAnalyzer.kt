@@ -108,9 +108,9 @@ class TrunkAnalyzer(context: Context) {
     private val env = OrtEnvironment.getEnvironment()
     private val session: OrtSession = context.assets.open(MODEL).use { it.readBytes() }.let { bytes ->
         try {  // XNNPACK: ONNX Runtime's fast backend for phone CPUs
-            OrtSession.SessionOptions().use { o -> o.addXnnpack(mapOf("intra_op_num_threads" to "4")); env.createSession(bytes, o) }
+            OrtSession.SessionOptions().use { o -> o.addXnnpack(mapOf("intra_op_num_threads" to "2")); env.createSession(bytes, o) }
         } catch (e: Exception) {
-            OrtSession.SessionOptions().use { o -> o.setIntraOpNumThreads(4); env.createSession(bytes, o) }
+            OrtSession.SessionOptions().use { o -> o.setIntraOpNumThreads(2); env.createSession(bytes, o) }  // 2: leave cores to ARCore
         }
     }
 

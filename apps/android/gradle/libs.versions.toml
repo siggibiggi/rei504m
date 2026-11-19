@@ -8,7 +8,7 @@ lifecycleRuntimeKtx = "2.6.1"
 activityCompose = "1.8.0"
 kotlin = "2.2.10"
 composeBom = "2026.02.01"
-arcore = "1.45.0"
+arcore = "1.57.0"
 onnxruntime = "1.19.2"
 
 [libraries]

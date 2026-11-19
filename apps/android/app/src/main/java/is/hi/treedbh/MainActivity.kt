@@ -137,6 +137,8 @@ class MainActivity : ComponentActivity() {
     @Volatile private var quickGeneration = 0                  // bumped by a reset: older estimates are dropped
     private var lastQuickNs = 0L
     private var lastLogMs = 0L
+    private var lastFrameTs = 0L
+    private var lastGlLogMs = 0L
     private val state = MeasureState()
     private var displayRotation = 0
     @Volatile private var lastSnapshot: Snapshot? = null
@@ -172,7 +174,7 @@ class MainActivity : ComponentActivity() {
         store = TreeStore(this)
         settings = Settings(getSharedPreferences("treedbh", MODE_PRIVATE))
         slow.execute {
-            val e = try { DistanceEstimator.create(this) } catch (e: Throwable) { null }  // also out of memory
+            val e = if (!QUICK_ON) null else try { DistanceEstimator.create(this) } catch (e: Throwable) { null }
             estimator = e
             runOnUiThread {
                 state.quickStatus = if (e == null) "Quick estimate: off (model files not in this app)" else "Quick estimate: --"
@@ -204,10 +206,20 @@ class MainActivity : ComponentActivity() {
                         // no depth, like Orb Vision: camera positions and photos only. (Tested 16 Nov: depth on did not
                         // make ARCore's tracking any steadier on the S24, about 6 losses a second either way.)
                         depthMode = Config.DepthMode.DISABLED
-                        focusMode = Config.FocusMode.AUTO
-                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                        // FIXED (ARCore's default, as Google's own viewer): autofocus changes the lens while walking and
+                        // broke the motion tracking on the S24 ("IMU and feature measurements are not synced")
+                        focusMode = Config.FocusMode.FIXED
+                        // BLOCKING (ARCore's default): one update per camera frame. LATEST_CAMERA_IMAGE let the
+                        // renderer ask about 180 times a second, which kept ARCore's tracking busy
+                        updateMode = Config.UpdateMode.BLOCKING
                         planeFindingMode = Config.PlaneFindingMode.HORIZONTAL  // the ground, for breast height
                     }
+                    // a 30 fps camera: ARCore's tracking is tuned for it
+                    try {
+                        val filter = com.google.ar.core.CameraConfigFilter(s).setTargetFps(
+                            java.util.EnumSet.of(com.google.ar.core.CameraConfig.TargetFps.TARGET_FPS_30))
+                        s.getSupportedCameraConfigs(filter).firstOrNull()?.let { s.cameraConfig = it }
+                    } catch (e: Exception) {}
                     s.configure(config)
                 }
             } catch (e: Exception) {
@@ -266,7 +278,16 @@ class MainActivity : ComponentActivity() {
             s.setDisplayGeometry(displayRotation, viewW, viewH)
             val frame = try { s.update() } catch (e: Exception) { return }
             background.draw(frame)
+            if (frame.timestamp == lastFrameTs) return  // no new camera image: nothing new to track or analyse
+            lastFrameTs = frame.timestamp
             val camera = frame.camera
+            val nowLog = System.currentTimeMillis()
+            if (nowLog - lastGlLogMs >= 1000) {  // once a second, from the camera loop itself: adb logcat -s TreeDBH
+                lastGlLogMs = nowLog
+                val planes = s.getAllTrackables(Plane::class.java).count { it.trackingState == TrackingState.TRACKING }
+                Log.i(TAG, "camera: ${camera.trackingState} ${camera.trackingFailureReason} | planes $planes | " +
+                    "frames tracked $trackedFrames lost $notTrackedFrames losses $losses")
+            }
             if (camera.trackingState != TrackingState.TRACKING) {
                 val why = when (camera.trackingFailureReason) {
                     TrackingFailureReason.INSUFFICIENT_LIGHT -> "Too dark: find more light"
@@ -296,6 +317,18 @@ class MainActivity : ComponentActivity() {
             lastNotTrackingMsg = ""
             val now = System.nanoTime()
             if (now - lastAnalysis < 200_000_000L || busy.get()) return
+            // pointing down at the floor (camera looking more than about 45 degrees down): only find the ground
+            val look = FloatArray(3).also { camera.pose.getTransformedAxis(2, -1f, it, 0) }  // camera -Z in the world
+            if (look[1] < -0.7f) {
+                val groundNow = s.getAllTrackables(Plane::class.java).any {
+                    it.trackingState == TrackingState.TRACKING && it.type == Plane.Type.HORIZONTAL_UPWARD_FACING }
+                runOnUiThread {
+                    state.reading = null
+                    state.status = if (groundNow || state.groundFound) "Ground found: now hold the phone upright, " +
+                        "trunk through the cross" else "Finding the ground: move the phone slowly over the floor"
+                }
+                return
+            }
             lastAnalysis = now
             val image = try { frame.acquireCameraImage() } catch (e: Exception) { return }
             val snap = try {
@@ -401,7 +434,8 @@ class MainActivity : ComponentActivity() {
         // (the quick estimate only within the distances its model was trained on, 0.2 to 1.3 m)
         distanceHint = if (!dist.isNaN()) dist else if (quickDist in 0.2..1.3) quickDist else distanceHint
         val now = System.nanoTime()
-        if (r.ok && !blurred && estimator != null && now - lastQuickNs > QUICK_EVERY_NS && slowBusy.compareAndSet(false, true)) {
+        if (QUICK_ON && r.ok && !blurred && estimator != null && now - lastQuickNs > QUICK_EVERY_NS &&
+            slowBusy.compareAndSet(false, true)) {
             lastQuickNs = now
             val angle = r.angleRad
             val gen = quickGeneration
@@ -1076,6 +1110,9 @@ class MainActivity : ComponentActivity() {
         const val KEY_STEP_M = 0.05       // kept photos at least 5 cm apart
         const val MAX_KEYFRAMES = 60
         const val TAG = "TreeDBH"
+        // the one-photo quick estimate: off (rejected for real trees, and its two big models took processor time
+        // from ARCore's tracking); the code stays for the record
+        const val QUICK_ON = false
         const val CAPTURE_PHOTOS = 7      // like Orb's 7 photos per tree
         const val QUICK_EVERY_NS = 1_500_000_000L  // the quick estimate at most every 1.5 s
     }
