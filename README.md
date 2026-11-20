@@ -1,7 +1,7 @@
 # Virtual Forest: measuring trees from photos
 
 Group 3, REI504M Cloud Computing and Big Data, University of Iceland, autumn 2026.
-Client: **Orb ehf**. Last updated: 17 November 2026 (Sprint 4 complete; final presentation 7 December 2026).
+Client: **Orb ehf**. Sprint 4 ran from 6 to 22 November 2026 (hand-in 22 November, 23:59).
 
 Measuring trees by hand is slow and expensive. Orb wants to measure trees from photos instead.
 This project teaches a computer model to look at **7 photos of a tree** and tell **how thick the
@@ -13,9 +13,11 @@ synthetic test trees (`dataset_oct26`) the average DBH error is **0.39 cm** (**9
 Orb's 3 cm target), down from **3.69 cm** in Sprint 2, and **0.63 cm** (**97%** within 3 cm) on
 `dataset_5nov`. For mobile use (US22), a lighter breast-height strip model runs in **0.09 s per
 tree** on 4 CPU threads (**1.31 cm** MAE, **90%** within 3 cm on 366 synthetic test trees) and is
-deployed in an Android prototype (`apps/android/`). On real Orb Vision photos (Haukadalur), trunk
-masks transfer to real bark, giving a **2.4 cm** median error when combined with a learned
-distance model (limited by missing phone camera distances/poses).
+used in an Android app (`apps/android/`). On Orb's 47 real Haukadalur trees, with the camera
+positions Orb corrected on 19 November, the two-step method measured **41 of 47** trees with a
+**1.51 cm** median error (**76%** within 3 cm, Sprint 3 mask model). The phone app's own model and
+circle fit, run on a phone on the same photos and camera positions, gave **1.43 cm** median and
+**80%** within 3 cm (41 of 47 trees). The app has not been tested in the field yet.
 
 ---
 
@@ -58,9 +60,11 @@ flowchart LR
 |---|---|---|---|---|
 | **Two-step mask + geometry** | `dataset_oct26` (8,531 trees) | 815 | **0.39 cm** | **99%** |
 | Guessing the average (26.3 cm) | `dataset_oct26` | 815 | 11.99 cm | 14% |
-| **Two-step mask + geometry** | `dataset_5nov` (landscape fix) | — | **0.63 cm** | **97%** |
+| **Two-step mask + geometry** | `dataset_5nov` (landscape fix) | 366 | **0.63 cm** | **97%** |
 | **Light strip phone model (US22)** | `dataset_5nov` (96 px strip, 0.09 s/tree CPU) | 366 | **1.31 cm** | **90%** |
-| **Real photos (geometry + distance model)** | Haukadalur (Orb Vision) | — | **2.4 cm** (median) | ~50% |
+| **Real photos, two-step method (Sprint 3 mask model), Orb's corrected poses** | Haukadalur (Orb Vision) | 47 (41 measured) | **1.51 cm** (median) | **76%** |
+| **Real photos, phone app's model and circle fit, on a phone** | Haukadalur (Orb Vision) | 47 (41 measured) | **1.43 cm** (median) | **80%** |
+| Guessing the average (15.1 cm) | Haukadalur | 47 | 6.81 cm (median) | 28% |
 
 - **GPU scaling (US13, JURECA):** DDP reaches **3.68x** speedup on 4 NVIDIA A100 GPUs at global batch 128 (`599.5` vs `162.9` photos/s, 92.0% efficiency; see [docs/US13_US14.md](docs/US13_US14.md)).
 - **Cloud cost (US14):** One 20-epoch training run (`57 min 23 s` billed, 0.96 h) costs **$3.51** on GCP/Azure (1x A100), **$21.00** on AWS (8-GPU minimum), or **122 core-hours** on JURECA.
@@ -120,7 +124,7 @@ changes "within 3 cm" by 20 points, so these numbers are rough. The same setting
 JURECA (NVIDIA A100) gave 8.33 cm.
 
 **Honest limits of these results**
-- The photos are computer-made (rendered in Unreal Engine). Real photos are not tested yet.
+- These photos are computer-made (rendered in Unreal Engine). Real photos were tested later, in Sprint 4 (see the table above).
 - Each setting was trained only once. Repeated runs are needed to know how much results vary.
 - On the full dataset, the average error on the validation trees still jumps from epoch to
   epoch: 29.6 cm in epoch 12, 3.74 cm in epoch 26 (the best one) and 11.9 cm in the last epoch.
@@ -166,21 +170,25 @@ flowchart LR
     SP1["Sprint 1, done<br/>(until 24 Sep)<br/><br/>Requirements and plan<br/>Orb's sample analysed"]
     SP2["Sprint 2, done<br/>(until 15 Oct)<br/><br/>Supercomputer access<br/>Full pipeline, steps 1 to 6<br/>Full dataset: 3.69 cm<br/>28 tests,<br/>pipeline code in main"]
     SP3["Sprint 3, done<br/>(until 5 Nov)<br/><br/>Orb's new data<br/>with trunk masks<br/>Mask model + geometry<br/>0.39 cm on 815 trees"]
-    SP4["Sprint 4, done<br/>(until 12 Nov)<br/><br/>US13/14 GPU scaling & cost<br/>US22 light phone model<br/>Real trees + Android app<br/>Final presentation 7 Dec"]
+    SP4["Sprint 4, done<br/>(6 to 22 Nov)<br/><br/>US13/14 GPU scaling & cost<br/>US22 light phone model<br/>Real trees: 1.51 cm median<br/>Android app: 1.43 cm on a phone"]
     SP1 --> SP2 --> SP3 --> SP4
     classDef done fill:#CDEBCD,stroke:#0ca30c,stroke-width:2px,color:#1a1a1a
     classDef next fill:#ffffff,stroke:#2a78d6,stroke-width:2px,stroke-dasharray:6 4,color:#1a1a1a
     class SP1,SP2,SP3,SP4 done
 ```
 
-**Done (Sprints 1–4)**
+**Done (Sprints 1 to 4)**
 - Access to the DEEP and JURECA supercomputers for all three members, plus [DATA_CONTRACT.md](DATA_CONTRACT.md).
 - Sprint 2 pipeline: end-to-end DBH prediction on 5,380 trees (`3.69 cm` MAE).
 - Sprint 3 two-step pipeline: `.tar` packing (`scripts/pack_orb.py`), trunk mask model + circle-fit geometry (`0.39 cm` MAE, `99%` within 3 cm on 815 test trees), species/size breakdown (`scripts/evaluate.py`), trunk centre & multi-view hints (`scripts/make_hints.py`).
-- Sprint 4 scaling, mobile & real trees: DDP multi-GPU scaling & cloud cost ([docs/US13_US14.md](docs/US13_US14.md)), lighter breast-height strip phone model (`--arch light --strip`, US22), landscape & real Haukadalur tree distance model (`scripts/train_distance.py`, `scripts/measure_real.py`), Android app ([apps/android/](apps/android/README.md)), and iOS port guide ([apps/IOS_PORT.md](apps/IOS_PORT.md)).
+- Sprint 4 scaling, mobile & real trees: DDP multi-GPU scaling & cloud cost ([docs/US13_US14.md](docs/US13_US14.md)), lighter breast-height strip phone model (`--arch light --strip`, US22), landscape fix, real Haukadalur trees with Orb's corrected camera positions (two-step method: 1.51 cm median, 76% within 3 cm, 41 of 47 trees), Android app ([apps/android/](apps/android/README.md)), and iOS port guide ([apps/IOS_PORT.md](apps/IOS_PORT.md)).
 
-**Remaining (before 7 December)**
-- Real-tree field testing with a tape measure (`apps/android/tools/field_test.py`), final report, and handover presentation to Orb.
+**Not done yet**
+- No live field test: the app has not yet been tested by walking around real trees with a tape measure
+  (`apps/android/tools/field_test.py` is ready for it).
+- The distance model (one photo, `scripts/train_distance.py`, `scripts/measure_real.py`) gave 2.41 cm median and
+  53% within 3 cm on the 47 real trees (no camera positions used). It was rejected for real use and is not in the
+  app: on public real trees standing 1.5 to 8 m away it read the distance at about half.
 
 ---
 
@@ -306,7 +314,7 @@ Good to know:
 
 | Member | Main work |
 |---|---|
-| Soukaïna Mahboub Mehboub | Project manager. Data loader, augmentation, two-step pipeline, real-tree evaluation, Android app (`TreeDBH`), JSC jobs, Sprint 3–4 docs |
+| Soukaïna Mahboub Mehboub | Project manager. Data loader, augmentation, two-step pipeline, real-tree evaluation, Android app (`TreeDBH`), JSC jobs, Sprint 3 and 4 docs |
 | Sigurður Kjartansson | Sprint 2 model & loss functions, model tests, Sprint 2 documents, lighter phone strip model (US22) |
 | Óli Þorbjörn Guðbjartsson | `Trees.json` parser & ±1.3 m split, parser tests, overlap loss integration, multi-GPU DDP scaling (US13) & cloud cost (US14), iOS app prototype |
 
