@@ -16,7 +16,7 @@ version works on every iPhone and measures the same way as Orb Vision.
 | `TrunkMath.kt` | All the geometry: edge search in the mask, sub-pixel edges, angle between rays, DBH from angle + distance, circle fit for walk-around, breast-height column. No Android code in it. | Port line by line to Swift (`TrunkMath.swift`). Port `TrunkMathTest.kt` to XCTest too: same inputs, same expected numbers. If those tests pass, the maths is the same. |
 | `TrunkAnalyzer.kt` | One camera frame to one reading: cuts the 96 px strip, runs the model, finds the edges, turns them into two world rays seen from above, sanity checks. No depth. | Port the logic; swap the image access and the ONNX calls (below). |
 | `MainActivity.kt` | ARCore session (depth off), every frame: pose, ground plane; walk-around circle fit, kept photos (7 saved per tree), progress bar, screen. | Rewrite in SwiftUI + ARKit. Keep the thresholds in the table below. |
-| `TreeStore.kt` | Saves each tree: photo JPG, one line in `trees.csv` (time, dbh_cm, fit_rms_cm, distance_m, places, span_deg, lat, lon, note, photo, log, capture), a `.jsonl` log of every frame, and `capture_<time>/` with 7 photos + Trees.json in Orb's layout. Share CSV. | Rewrite (FileManager + share sheet). Keep the **same CSV header**. |
+| `TreeStore.kt` | Saves each tree: photo JPG, one line in `trees.csv` (time, dbh_cm, fit_rms_cm, distance_m, places, span_deg, quick_dbh_cm, lat, lon, species, tape_cm, breast_height_m, ground_found, quality, note, photo, log, capture; quick_dbh_cm stays empty because the quick estimate is off), a `.jsonl` log of every frame, and `capture_<time>/` with 7 photos + Trees.json in Orb's layout. Share CSV, or everything as one zip. | Rewrite (FileManager + share sheet). Keep the **same CSV header**. |
 | `BackgroundRenderer.kt` | Draws the camera image with OpenGL. | Not needed: `ARSCNView` / `RealityKit ARView` draws the camera for you. |
 | `app/src/main/assets/trunk_strip_light.onnx` | The trunk mask model (11.4 MB). | Use the same file. |
 
@@ -63,7 +63,7 @@ the trunk lies **across** the image: heights run along the image's x, and the tr
 | Walk-around adds a place | after 1 s of stable tracking, edge rays not near vertical, moved >= 3 cm since the last place, max 400 |
 | Circle fit | from 6 places, `fitCircleRobust` (RANSAC): circles from many groups of 4 places, the one most places agree with (lines within 1.5 cm) is fitted again; places after a tracking jump are outvoted |
 | Believable fit | radius 0.5 to 75 cm, every camera at least 10 cm outside the trunk and under 5 m away |
-| Walk-around **done** | span >= 30 degrees around the trunk and >= 8 places used (60 to 90 degrees is best; the bar is full at 90) |
+| Walk-around **done** | span >= 30 degrees around the trunk and >= 8 places used (60 to 90 degrees is best; the bar is full at the target set in Settings: 45, 60 or 90 degrees, default 60) |
 | Capture photos | keep a frame every 5 cm walked (max 60, thinned to every second when full); on save pick 7 spread evenly over the walked arc (`spreadPicks`) and write `capture_<time>/Trees.json` + images (see `TreeStore.kt`) |
 | Tracking lost | > 150 ms: reset the measurement; message only after 300 ms |
 | Ground plane | a horizontal upward plane at least 0.5 m below the camera |
