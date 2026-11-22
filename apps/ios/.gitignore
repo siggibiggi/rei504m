@@ -1,0 +1,6 @@
+.DS_Store
+xcuserdata/
+build/
+DerivedData/
+# Orb's real Haukadalur photos for the in-app test (Orb's data, not in git)
+orb_replay/

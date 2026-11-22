@@ -68,7 +68,7 @@ flowchart LR
 
 - **GPU scaling (US13, JURECA):** DDP reaches **3.68x** speedup on 4 NVIDIA A100 GPUs at global batch 128 (`599.5` vs `162.9` photos/s, 92.0% efficiency; see [docs/US13_US14.md](docs/US13_US14.md)).
 - **Cloud cost (US14):** One 20-epoch training run (`57 min 23 s` billed, 0.96 h) costs **$3.51** on GCP/Azure (1x A100), **$21.00** on AWS (8-GPU minimum), or **122 core-hours** on JURECA.
-- **Phone apps:** An Android prototype (`TreeDBH` in [apps/android/](apps/android/README.md)) runs the light US22 ONNX model offline on-device; [apps/IOS_PORT.md](apps/IOS_PORT.md) documents the iOS/ARKit port.
+- **Phone apps:** An Android prototype (`TreeDBH` in [apps/android/](apps/android/README.md)) runs the light US22 ONNX model offline on-device; the iPhone version (`TreeScan` in [apps/ios/](apps/ios/README.md)) is ported from it following [apps/IOS_PORT.md](apps/IOS_PORT.md).
 
 ### Orb's new dataset with trunk masks (860 trees), 23 October 2026
 
@@ -181,7 +181,7 @@ flowchart LR
 - Access to the DEEP and JURECA supercomputers for all three members, plus [DATA_CONTRACT.md](DATA_CONTRACT.md).
 - Sprint 2 pipeline: end-to-end DBH prediction on 5,380 trees (`3.69 cm` MAE).
 - Sprint 3 two-step pipeline: `.tar` packing (`scripts/pack_orb.py`), trunk mask model + circle-fit geometry (`0.39 cm` MAE, `99%` within 3 cm on 815 test trees), species/size breakdown (`scripts/evaluate.py`), trunk centre & multi-view hints (`scripts/make_hints.py`).
-- Sprint 4 scaling, mobile & real trees: DDP multi-GPU scaling & cloud cost ([docs/US13_US14.md](docs/US13_US14.md)), lighter breast-height strip phone model (`--arch light --strip`, US22), landscape fix, real Haukadalur trees with Orb's corrected camera positions (two-step method: 1.51 cm median, 76% within 3 cm, 41 of 47 trees), Android app ([apps/android/](apps/android/README.md)), and iOS port guide ([apps/IOS_PORT.md](apps/IOS_PORT.md)).
+- Sprint 4 scaling, mobile & real trees: DDP multi-GPU scaling & cloud cost ([docs/US13_US14.md](docs/US13_US14.md)), lighter breast-height strip phone model (`--arch light --strip`, US22), landscape fix, real Haukadalur trees with Orb's corrected camera positions (two-step method: 1.51 cm median, 76% within 3 cm, 41 of 47 trees), Android app ([apps/android/](apps/android/README.md)), iOS port guide ([apps/IOS_PORT.md](apps/IOS_PORT.md)) and iOS app ([apps/ios/](apps/ios/README.md)).
 
 **Not done yet**
 - No live field test: the app has not yet been tested by walking around real trees with a tape measure
@@ -303,7 +303,7 @@ Good to know:
 | `scripts/depth_check.py` | Older datasets: is the rendered trunk as thick as its circle in Trees.json? (from Orb's depth images) |
 | `tests/` | 104 automatic unit/pipeline tests |
 | `DATA_CONTRACT.md` | The agreed format of the data passed from one step of the pipeline to the next |
-| `apps/` | The phone app: `apps/android/` (TreeDBH, measures a real tree's DBH on the phone) and `apps/IOS_PORT.md` (guide for the iOS version) |
+| `apps/` | The phone app: `apps/android/` (TreeDBH, measures a real tree's DBH on the phone), `apps/ios/` (TreeScan, the same app on an iPhone) and `apps/IOS_PORT.md` (guide for the iOS version) |
 | `docs/JSC_GUIDE.md` | Step-by-step guide to running the whole pipeline on JSC |
 | `docs/US13_US14.md` | Multi-GPU DDP scaling results (US13) and cloud cost comparison (US14) |
 | `docs/images/` | Pictures used in this README |

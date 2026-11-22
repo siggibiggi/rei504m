@@ -1,0 +1,60 @@
+name: TreeScan
+options:
+  bundleIdPrefix: com.gudbjartsson
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  onnxruntime:
+    url: https://github.com/microsoft/onnxruntime-swift-package-manager
+    exactVersion: 1.24.2
+targets:
+  TreeScan:
+    type: application
+    platform: iOS
+    sources:
+      - path: TreeScan
+        excludes:
+          - Info.plist
+    dependencies:
+      - package: onnxruntime
+        product: onnxruntime
+    info:
+      path: TreeScan/Info.plist
+      properties:
+        CFBundleDisplayName: TreeScan
+        CFBundleShortVersionString: "2.0"
+        CFBundleVersion: "3"
+        UILaunchScreen: {}
+        UIRequiredDeviceCapabilities: [arkit]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSCameraUsageDescription: TreeScan photographs the tree trunk while you walk around it, to measure its diameter.
+        NSLocationWhenInUseUsageDescription: TreeScan saves where each tree stands.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gudbjartsson.TreeScan
+        DEVELOPMENT_TEAM: 25M84USR6J
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "3"
+    scheme:
+      testTargets:
+        - TreeScanTests
+  TreeScanTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: TreeScanTests
+    dependencies:
+      - target: TreeScan
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gudbjartsson.TreeScanTests
+        DEVELOPMENT_TEAM: 25M84USR6J
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
